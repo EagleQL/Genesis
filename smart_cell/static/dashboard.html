@@ -4940,6 +4940,7 @@ function renderActiveViewOnly(s) {
   } else if (v === "overview") {
     renderTopology(s.topology || {});
     renderEcology(s.ecology || null);
+    renderCapabilities(s.capabilities || null);
   } else if (v === "logs") {
     renderEcology(s.ecology || null);
     _renderBadgesAndActiveTables(s);
