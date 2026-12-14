@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 
+from smart_cell.bus import MAX_ENV_RR_TOPICS, SignalBus
 from smart_cell.metabolism import MetabolicConfig
 from smart_cell.runtime import CellRuntime
+from smart_cell.symbolic_engine import EgglogSymbolicBrain
 from smart_cell.types import CellRecord, CellStatus, Signal
 
 
@@ -321,6 +324,97 @@ class KernelAndMetabolismTests(unittest.TestCase):
                 self.assertEqual(len(rt.store.list_outputs()), 1)
                 t_after = rt.store.get_cell(tissue.cell_id)
                 self.assertIn("agent", t_after.state_json)
+            finally:
+                rt.close()
+
+    def test_signal_bus_concurrent_mount_unmount_and_bounded_rr(self) -> None:
+        bus = SignalBus()
+        errors: list[Exception] = []
+        stop = threading.Event()
+
+        def mutator() -> None:
+            try:
+                for i in range(120):
+                    cid = f"cell_{i % 12}"
+                    bus.mount(cid, ["env.concurrent.*"], lambda _s: [], pool_key=f"pool:{i % 4}")
+                    if i % 3 == 0:
+                        bus.rewire(cid, ["env.concurrent.*", "cell.extra"])
+                    if i % 2 == 0:
+                        bus.unmount(cid)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        def drainer() -> None:
+            try:
+                n = 0
+                while not stop.is_set() or n < 80:
+                    bus.publish(Signal(f"env.concurrent.t{n % 20}", "env:test", {"n": n}))
+                    bus.drain(max_steps=32)
+                    n += 1
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(target=mutator)
+        t2 = threading.Thread(target=drainer)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertEqual(errors, [])
+
+        # Unmounting last member of a pool cleans up _rr; _env_rr stays capped
+        bus.mount("a", ["env.*"], lambda _s: [], pool_key="ephemeral:pool")
+        bus.mount("b", ["env.*"], lambda _s: [], pool_key="other:pool")
+        for idx in range(MAX_ENV_RR_TOPICS + 40):
+            bus._select_dispatch_targets(f"env.topic.{idx}", "env:src")
+        self.assertLessEqual(len(bus._env_rr), MAX_ENV_RR_TOPICS)
+        bus.unmount("a")
+        self.assertNotIn("ephemeral:pool", bus._rr)
+
+    def test_runtime_evicts_caches_on_apoptosis_and_bounds_emit_and_symbolic_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            try:
+                code = (
+                    "def handle(signal):\n"
+                    "    return [{'topic': 'cell.out.v', 'payload': {'title': str(signal['payload'].get('k'))}}]\n"
+                )
+                ok, cell = rt.mount_differentiated_cell(
+                    "evict_probe", "probe", ["env.probe"], ["cell.out.v"], code,
+                    [{"signal": Signal("env.probe", "t", {"k": 1}).to_dict(), "expect_topics": ["cell.out.v"]}],
+                    "test cache eviction", tier="cell",
+                )
+                self.assertTrue(ok and isinstance(cell, CellRecord))
+                rt.ingest_signal(Signal("env.probe", "env:test", {"k": "first"}))
+                self.assertIn(cell.cell_id, rt._code_cache)
+                self.assertIn(cell.cell_id, rt._recent_input_keys)
+
+                # Apoptosis must evict both code and input novelty caches
+                self.assertTrue(rt.apoptose_cell(cell.cell_id, "test_evict"))
+                self.assertNotIn(cell.cell_id, rt._code_cache)
+                self.assertNotIn(cell.cell_id, rt._recent_input_keys)
+
+                # Emission novelty topic map stays bounded at <= 256 topics
+                for i in range(300):
+                    rt._compute_emission_novelty(f"cell.topic.{i}", {"title": f"msg_{i}"})
+                self.assertLessEqual(len(rt._recent_emit_keys), 256)
+
+                # EgglogSymbolicBrain Dedup is thread-safe and evicts oldest deterministically
+                brain = EgglogSymbolicBrain(rt)
+                pipe = '(EmitDigest (Dedup (Raw "env.test")) "info")'
+                res1 = brain.execute_pipeline(pipe, {"title": "dup_item", "url": "https://example.com/1"})
+                res2 = brain.execute_pipeline(pipe, {"title": "dup_item", "url": "https://example.com/1"})
+                self.assertFalse(res1["dropped"])
+                self.assertTrue(res2["dropped"])
+
+                # Fill past 2000 entries -> oldest ("dup_item") is deterministically evicted
+                for i in range(2005):
+                    brain.execute_pipeline(pipe, {"title": f"item_{i}", "url": f"https://example.com/n/{i}"})
+                self.assertLessEqual(len(brain._seen_dedup), 2000)
+                res3 = brain.execute_pipeline(pipe, {"title": "dup_item", "url": "https://example.com/1"})
+                self.assertFalse(res3["dropped"])
             finally:
                 rt.close()
 

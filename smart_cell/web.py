@@ -794,16 +794,18 @@ class ColonyController:
         )
         self.runtime.store.save_source(src)
         self.sync_dynamic_sensors()
-        # Poll newly added source immediately (non-evolving) so signals appear right away
+        # Poll newly added source immediately (non-evolving) without holding _lock during network I/O
         sensor = self._source_sensors.get(src.source_id)
         emitted = 0
         if sensor is not None:
-            with self._lock:
-                for sig in sensor.poll():
-                    self.runtime.bus.publish(sig)
-                    emitted += 1
-                self.runtime.bus.drain(on_dispatch=self.runtime.store.record_signal)
-        self._broadcast("state", self.get_state())
+            initial_signals = sensor.poll()
+            emitted = len(initial_signals)
+            if initial_signals:
+                with self._lock:
+                    for sig in initial_signals:
+                        self.runtime.bus.publish(sig)
+                    self.runtime.bus.drain(on_dispatch=self.runtime.store.record_signal)
+        self._broadcast_state()
         res = src.to_dict()
         res["initial_emitted"] = emitted
         res["last_error"] = getattr(sensor, "last_error", None) if sensor else None
@@ -814,7 +816,7 @@ class ColonyController:
         if not ok:
             return {"ok": False, "error": "source_not_found"}
         self.sync_dynamic_sensors()
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return {"ok": True, "source_id": source_id, "enabled": enabled}
 
     def delete_source(self, source_id: str) -> dict[str, Any]:
@@ -822,7 +824,7 @@ class ColonyController:
         if not ok:
             return {"ok": False, "error": "source_not_found"}
         self.sync_dynamic_sensors()
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return {"ok": True, "source_id": source_id}
 
     def start(self) -> None:
@@ -872,15 +874,15 @@ class ColonyController:
                         if eco_tick % 2 == 1:
                             ev = self.sensory_system.evolve_sensory_organ(force=False)
                             if ev.get("ok"):
-                                self._broadcast("state", self.get_state())
+                                self._broadcast_state()
                         elif eco_tick % 4 == 2:
                             ds = self.sensory_system.discover_sources_for_organ()
                             if ds.get("ok"):
-                                self._broadcast("state", self.get_state())
+                                self._broadcast_state()
                         else:
                             op = self.sensory_system.optimize_sensory_organ(force=False)
                             if op.get("ok"):
-                                self._broadcast("state", self.get_state())
+                                self._broadcast_state()
                     except Exception:
                         pass
                 # Autonomous functional atomic unit convergence & scarce privilege merit review (~every 105s-180s)
@@ -888,19 +890,19 @@ class ColonyController:
                     try:
                         cv = self.atoms.converge_redundant_atoms(force=False)
                         if cv.get("converged", 0) > 0:
-                            self._broadcast("state", self.get_state())
+                            self._broadcast_state()
                     except Exception:
                         pass
                     try:
                         pv = self.verifier.evaluate_and_allocate_privileges(force=False)
                         if pv.get("changes"):
-                            self._broadcast("state", self.get_state())
+                            self._broadcast_state()
                     except Exception:
                         pass
                     try:
                         sym = self.symbolic.run_reasoning_and_synthesis(force=False)
                         if sym.get("pipelines_upgraded", 0) > 0:
-                            self._broadcast("state", self.get_state())
+                            self._broadcast_state()
                     except Exception:
                         pass
                 # Low-frequency LLM verification, privileged bypass evolution, and hourly autonomous work delivery
@@ -908,17 +910,17 @@ class ColonyController:
                     try:
                         vr = self.verifier.run_verification_cycle(force=False)
                         if vr.get("ok"):
-                            self._broadcast("state", self.get_state())
+                            self._broadcast_state()
                         pe = self.verifier.run_privileged_llm_evolution(force=False)
                         if pe.get("ok"):
-                            self._broadcast("state", self.get_state())
+                            self._broadcast_state()
                     except Exception:
                         pass
                     try:
                         self.work_engine.discover_opportunities()
                         wd = self.work_engine.produce_hourly_deliverable(force=False)
                         if wd.get("ok"):
-                            self._broadcast("state", self.get_state())
+                            self._broadcast_state()
                     except Exception:
                         pass
                 # Periodic SQLite retention pruning (~every 11 min) so DB size stays compact long-term
@@ -961,10 +963,21 @@ class ColonyController:
         with self._sse_lock:
             self._subscribers.discard(q)
 
+    def has_sse_subscribers(self) -> bool:
+        with self._sse_lock:
+            return bool(self._subscribers)
+
+    def _broadcast_state(self, state: dict[str, Any] | None = None) -> None:
+        if not self.has_sse_subscribers():
+            return
+        self._broadcast("state", state if state is not None else self.get_state())
+
     def _broadcast(self, event_name: str, payload: dict[str, Any]) -> None:
-        msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
         with self._sse_lock:
             targets = list(self._subscribers)
+        if not targets:
+            return
+        msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
         for q in targets:
             try:
                 q.put_nowait(msg)
@@ -994,7 +1007,7 @@ class ColonyController:
     def _run_evolve(self, force: bool) -> dict[str, Any]:
         with self._evolve_lock:
             self.evolving = True
-            self._broadcast("state", self.get_state())
+            self._broadcast_state()
             try:
                 rep = self.stem.evolve_once(force=force)
                 rep_dict = self._report_to_dict(rep)
@@ -1019,7 +1032,7 @@ class ColonyController:
             payload = {"ok": True, **res.to_dict(), "ts": time.time()}
             if res.actions or force:
                 self.last_forage = payload
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
             return payload
         finally:
             self._forage_lock.release()
@@ -1079,7 +1092,7 @@ class ColonyController:
             payload = {**res.to_dict(), "ts": time.time()}
             if res.skipped_reason is None or force:
                 self.last_exploration = payload
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
             return payload
         finally:
             self._explore_lock.release()
@@ -1115,7 +1128,7 @@ class ColonyController:
             payload = {**res, "ts": time.time()}
             if res.get("skipped_reason") is None or force:
                 self.last_agency_action = payload
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
             return payload
         finally:
             self._agency_lock.release()
@@ -1129,7 +1142,7 @@ class ColonyController:
                 age_years=age, force=force, target_key=target_key
             )
             if req is not None:
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
             return {"ok": True, "request": req}
 
     def decide_permission_request(
@@ -1143,7 +1156,7 @@ class ColonyController:
             updated = self.agency.decide_request(
                 req_id=req_id, approve=approve, note=note, scope_override=scope
             )
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return {"ok": True, "request": updated}
 
     def grant_permission_direct(
@@ -1155,13 +1168,13 @@ class ColonyController:
             res = self.agency.set_permission(
                 permission_key, granted=True, scope=scope or {}, source="human_direct"
             )
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return {"ok": True, "permission_key": permission_key, "grant": res}
 
     def revoke_permission(self, permission_key: str, note: str = "") -> dict[str, Any]:
         with self._agency_lock:
             res = self.agency.revoke_permission(permission_key, note=note)
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return {"ok": True, **res}
 
     def configure_permission(
@@ -1169,7 +1182,7 @@ class ColonyController:
     ) -> dict[str, Any]:
         with self._agency_lock:
             res = self.agency.update_permission_scope(permission_key, scope)
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return {"ok": True, "permission_key": permission_key, "grant": res}
 
     def _make_doc_llm_extractor(self) -> Any:
@@ -1201,7 +1214,7 @@ class ColonyController:
                 permission_key, doc_url=doc_url, llm_extract_fn=self._make_doc_llm_extractor()
             )
         if res.get("ok"):
-            self._broadcast("state", self.get_state())
+            self._broadcast_state()
         return res
 
     def read_agency_file(self, rel_path: str) -> dict[str, Any] | None:
@@ -1241,7 +1254,7 @@ class ColonyController:
             payload = {**res, "ts": time.time()}
             if res.get("ok") and res.get("organism"):
                 self.last_speciation = payload
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
             return payload
         finally:
             self._speciate_lock.release()
@@ -1263,7 +1276,7 @@ class ColonyController:
                 organism_id=organism_id, modality=modality, force=force
             )
         if res.get("ok"):
-            self._broadcast("state", self.get_state())
+            self._broadcast_state()
         return res
 
     def trigger_ecology_step(
@@ -1283,7 +1296,7 @@ class ColonyController:
             payload = {**res, "ts": time.time()}
             if res.get("actions") or force:
                 self.last_ecology_step = payload
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
             return payload
         finally:
             self._speciate_lock.release()
@@ -1303,12 +1316,12 @@ class ColonyController:
             allow_exocortex=allow_exocortex,
             age_years=age,
         )
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return res
 
     def rate_mission(self, mission_id: str, rating: int) -> dict[str, Any]:
         res = self.missions.rate_mission(mission_id, rating)
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return res
 
     def _run_hunger_reflexes_bg(self) -> None:
@@ -1329,7 +1342,7 @@ class ColonyController:
                 force=False,
             )
             if evs:
-                self._broadcast("state", self.get_state())
+                self._broadcast_state()
         finally:
             self._speciate_lock.release()
 
@@ -1388,8 +1401,7 @@ class ColonyController:
                 target=self._run_hunger_reflexes_bg,
                 daemon=True,
             ).start()
-        state = self.get_state()
-        self._broadcast("state", state)
+        self._broadcast_state()
         return {
             "dispatched": dispatched,
             "poll_count": self.poll_count,
@@ -1399,8 +1411,7 @@ class ColonyController:
 
     def trigger_evolve(self) -> dict[str, Any]:
         rep_dict = self._run_evolve(force=True)
-        state = self.get_state()
-        self._broadcast("state", state)
+        self._broadcast_state()
         return rep_dict
 
     def trigger_pure_code_turbo(self) -> dict[str, Any] | None:
@@ -1410,7 +1421,7 @@ class ColonyController:
                 return None
             rep_dict = self._report_to_dict(rep)
             self.last_report = rep_dict
-        self._broadcast("state", self.get_state())
+        self._broadcast_state()
         return rep_dict
 
     def trigger_stimulus_burst(
@@ -1427,8 +1438,7 @@ class ColonyController:
                 on_dispatch=self.runtime.store.record_signal
             )
         rep_dict = self._run_evolve(force=False) if auto_evolve else None
-        state = self.get_state()
-        self._broadcast("state", state)
+        self._broadcast_state()
         return {
             "ok": True,
             "injected": len(signals),
@@ -1442,9 +1452,8 @@ class ColonyController:
             raise RuntimeError("webhook_sensor_not_enabled")
         with self._lock:
             sig = self.webhook_sensor.push(subtopic, payload)
-            dispatched = self.runtime.poll_sensors()
-            state = self.get_state()
-        self._broadcast("state", state)
+            dispatched = self.runtime.poll_sensor(self.webhook_sensor)
+        self._broadcast_state()
         return {"signal_id": sig.id, "topic": sig.topic, "dispatched": dispatched}
 
     def submit_feedback(
@@ -1452,9 +1461,8 @@ class ColonyController:
     ) -> dict[str, Any]:
         with self._lock:
             ok, affected = self.runtime.submit_feedback(output_id, score, note)
-            state = self.get_state()
         if ok:
-            self._broadcast("state", state)
+            self._broadcast_state()
         return {"ok": ok, "output_id": output_id, "score": score, "affected": affected}
 
     def set_control(
@@ -1533,20 +1541,30 @@ class ColonyController:
                     "speciation_enabled",
                     "true" if self.speciation.enabled else "false",
                 )
-            state = self.get_state()
-        self._broadcast("state", state)
-        return {
-            "running": self.running,
-            "goal": self.stem.goal,
-            "hourly_llm_limit": self.stem.hourly_llm_limit,
-            "daily_usd_budget": self.stem.daily_usd_budget,
-            "quota": state["quota"],
-            "turbo": state["turbo"],
-            "stimulus": state["stimulus"],
-            "foraging": state["foraging"],
-            "explorer": state["explorer"],
-            "agency": state["agency"],
+            running_val = self.running
+            goal_val = self.stem.goal
+            hourly_val = self.stem.hourly_llm_limit
+            daily_val = self.stem.daily_usd_budget
+            stimulus_val = (
+                self.stimulus_sensor.status()
+                if self.stimulus_sensor is not None
+                else {"intensity": "off", "batch_size": 0, "emitted_total": 0, "last_poll_ts": 0.0}
+            )
+        age_years = self.current_biological_age()
+        res = {
+            "running": running_val,
+            "goal": goal_val,
+            "hourly_llm_limit": hourly_val,
+            "daily_usd_budget": daily_val,
+            "quota": self.stem.quota_status(),
+            "turbo": self.stem.turbo_status(),
+            "stimulus": stimulus_val,
+            "foraging": {**self.foraging.summary(), "last_step": self.last_forage},
+            "explorer": {**self.explorer.summary(age_years=age_years), "last_step": self.last_exploration},
+            "agency": {**self.agency.snapshot(age_years=age_years), "last_action": self.last_agency_action},
         }
+        self._broadcast_state()
+        return res
 
     def get_cell_code(self, cell_id: str) -> dict[str, Any] | None:
         cell = self.runtime.store.get_cell(cell_id)
@@ -1600,7 +1618,8 @@ class ColonyController:
             cells = self.runtime.store.list_cells()
             outputs = self.runtime.store.list_outputs(limit=30)
             signals = self.runtime.store.recent_signals(limit=40)
-            unhandled = self.runtime.store.recent_unhandled_signals(limit=20)
+            unhandled = self.runtime.store.recent_unhandled_signals(limit=25)
+            sensors_snap = self.runtime.snapshot_sensors()
             lineage_full = self.runtime.store.list_lineage(limit=500)
             lineage = lineage_full[-60:]
             ledger = self.runtime.store.energy_history(limit=50)
@@ -1699,7 +1718,7 @@ class ColonyController:
             )
             sensor_list = [
                 {"id": s.sensor_id, "type": type(s).__name__, "topic": _sensor_topic(s)}
-                for s in self.runtime.sensors
+                for s in sensors_snap
             ]
             org_relations = self.runtime.store.list_organism_relations(limit=60)
             org_events = self.runtime.store.list_organism_events(limit=160)
@@ -1770,13 +1789,10 @@ class ColonyController:
                 "last_report": self.last_report,
                 "sources": self.list_sources(),
                 "ecology": self.runtime.metabolism.ecology_summary(),
-                "sensors": [
-                    {"id": s.sensor_id, "type": type(s).__name__, "topic": _sensor_topic(s)}
-                    for s in self.runtime.sensors
-                ],
-                "unhandled_topics": sorted(self.stem.build_snapshot()["unhandled_by_topic"].keys()),
-                "topology": build_topology(self.runtime.sensors, cells),
-                "capabilities": build_capabilities_summary(self.runtime.sensors, cells, lineage_full),
+                "sensors": sensor_list,
+                "unhandled_topics": sorted(StemCell.extract_unhandled_by_topic(cells, unhandled).keys()),
+                "topology": build_topology(sensors_snap, cells),
+                "capabilities": build_capabilities_summary(sensors_snap, cells, lineage_full),
                 "lifecycle": lc,
                 "foraging": foraging_state,
                 "explorer": explorer_state,
@@ -2210,7 +2226,7 @@ def create_web_server(
             if path == "/api/work/discover":
                 st_cur = controller.get_state()
                 res = controller.work_engine.discover_opportunities(human_mirror=st_cur.get("human_mirror"))
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200, {
                     "ok": True,
                     "elapsed_us": res["elapsed_us"],
@@ -2230,7 +2246,7 @@ def create_web_server(
                     push_webhook=push_wh,
                     force=True,
                 )
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200 if res.get("ok") else 422, res)
                 return
 
@@ -2241,7 +2257,7 @@ def create_web_server(
                     owner_focus_guild=str(focus) if focus else None,
                     force=force,
                 )
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200, res)
                 return
 
@@ -2270,7 +2286,7 @@ def create_web_server(
                 )
                 if res.get("ok"):
                     controller.symbolic.run_reasoning_and_synthesis(force=True)
-                    controller._broadcast("state", controller.get_state())
+                    controller._broadcast_state()
                 self._send_json(200 if res.get("ok") else 422, res)
                 return
 
@@ -2291,7 +2307,7 @@ def create_web_server(
             if path == "/api/atoms/converge":
                 force = bool(body.get("force", True))
                 res = controller.atoms.converge_redundant_atoms(force=force)
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200, res)
                 return
 
@@ -2304,7 +2320,7 @@ def create_web_server(
                     organism_id=str(org_id) if org_id else None,
                     force=force,
                 )
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200 if res.get("ok") else 422, res)
                 return
 
@@ -2316,14 +2332,14 @@ def create_web_server(
                     self._send_json(400, {"error": "organism_id_required"})
                     return
                 res = controller.verifier.set_organism_llm_privilege(org_id, enabled, reason=reason)
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
 
             if path == "/api/verification/evaluate_privileges":
                 force = bool(body.get("force", True))
                 res = controller.verifier.evaluate_and_allocate_privileges(force=force)
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200, res)
                 return
 
@@ -2336,7 +2352,7 @@ def create_web_server(
                     backend=backend,
                     force=force,
                 )
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200 if res.get("ok") else 422, res)
                 return
 
@@ -2344,7 +2360,7 @@ def create_web_server(
                 vacuum = bool(body.get("vacuum", False))
                 removed = controller.runtime.store.prune_history(vacuum=vacuum)
                 stats = controller.runtime.store.db_stats()
-                controller._broadcast("state", controller.get_state())
+                controller._broadcast_state()
                 self._send_json(200, {"ok": True, "removed": removed, "db_stats": stats})
                 return
 

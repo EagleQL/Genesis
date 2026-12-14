@@ -10,7 +10,7 @@ from typing import Any
 from .evolution_engine import PureCodeTurboEngine
 from .llm import BaseBrain, LocalHeuristicBrain
 from .runtime import CellRuntime
-from .types import CellRecord, EvolutionAction, TokenUsage
+from .types import CellRecord, CellStatus, EvolutionAction, TokenUsage
 
 
 DEFAULT_GOAL = (
@@ -87,9 +87,10 @@ class StemCell:
         )
         return st
 
-    def build_snapshot(self) -> dict[str, Any]:
-        all_cells = self.runtime.store.list_cells()
-        unhandled = self.runtime.store.recent_unhandled_signals(limit=25)
+    @staticmethod
+    def extract_unhandled_by_topic(
+        all_cells: list[CellRecord], unhandled: list[dict[str, Any]]
+    ) -> dict[str, list[dict[str, Any]]]:
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for sig in unhandled:
             topic = sig["topic"]
@@ -115,6 +116,12 @@ class StemCell:
                 grouped[topic].append(
                     {"source": sig["source"], "payload": compact_p}
                 )
+        return dict(grouped)
+
+    def build_snapshot(self) -> dict[str, Any]:
+        all_cells = self.runtime.store.list_cells()
+        unhandled = self.runtime.store.recent_unhandled_signals(limit=25)
+        grouped = self.extract_unhandled_by_topic(all_cells, unhandled)
 
         alive_cells = [
             {
@@ -138,7 +145,8 @@ class StemCell:
                 "negative_feedback": c.negative_feedback,
                 "age_ticks": c.age_ticks,
             }
-            for c in self.runtime.store.alive_cells()
+            for c in all_cells
+            if c.status == CellStatus.ALIVE.value
         ]
         recent_errors = self.runtime.store.recent_signals(limit=10, topic="cell.error")
         recent_feedback = self.runtime.store.recent_feedback(limit=10)

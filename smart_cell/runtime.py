@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 from pathlib import Path
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -133,10 +135,11 @@ class CellRuntime:
         self.store = StateStore(self.state_dir / "state.db")
         self.bus = SignalBus()
         self.metabolism = Metabolism(self.store, metabolic_config)
+        self._state_lock = threading.RLock()
         self.sensors: list[BaseSensor] = []
         self.on_output = on_output
         self._code_cache: dict[str, str] = {}
-        self._recent_emit_keys: dict[str, list[str]] = {}
+        self._recent_emit_keys: OrderedDict[str, list[str]] = OrderedDict()
         self._recent_input_keys: dict[str, list[str]] = {}
         self.exclusive_consumed_count: int = 0
         self.exclusive_contested_skips: int = 0
@@ -150,13 +153,24 @@ class CellRuntime:
         self.store.close()
 
     def register_sensor(self, sensor: BaseSensor) -> None:
-        self.sensors = [s for s in self.sensors if s.sensor_id != sensor.sensor_id]
-        self.sensors.append(sensor)
+        with self._state_lock:
+            self.sensors = [s for s in self.sensors if s.sensor_id != sensor.sensor_id]
+            self.sensors.append(sensor)
 
     def unregister_sensor(self, sensor_id: str) -> bool:
-        before = len(self.sensors)
-        self.sensors = [s for s in self.sensors if s.sensor_id != sensor_id]
-        return len(self.sensors) < before
+        with self._state_lock:
+            before = len(self.sensors)
+            self.sensors = [s for s in self.sensors if s.sensor_id != sensor_id]
+            return len(self.sensors) < before
+
+    def snapshot_sensors(self) -> list[BaseSensor]:
+        with self._state_lock:
+            return list(self.sensors)
+
+    def _evict_cell_caches(self, cell_id: str) -> None:
+        with self._state_lock:
+            self._code_cache.pop(cell_id, None)
+            self._recent_input_keys.pop(cell_id, None)
 
     def _mount_seed_effector(self) -> None:
         cell_id = "seed_user_effector"
@@ -194,17 +208,18 @@ class CellRuntime:
             or p
         )[:120]
         fp = f"{signal.topic}|{core}"
-        ring = self._recent_input_keys.setdefault(cell_id, [])
-        if fp in ring[-8:]:
-            return 0.0
-        if fp in ring:
+        with self._state_lock:
+            ring = self._recent_input_keys.setdefault(cell_id, [])
+            if fp in ring[-8:]:
+                return 0.0
+            if fp in ring:
+                ring.append(fp)
+                if len(ring) > 48:
+                    del ring[:-48]
+                return 0.35
             ring.append(fp)
             if len(ring) > 48:
                 del ring[:-48]
-            return 0.35
-        ring.append(fp)
-        if len(ring) > 48:
-            del ring[:-48]
         # Cross-tier/internal meta-cognitive signals carry richer information density
         if signal.topic.startswith("internal.") or signal.topic.startswith("tissue."):
             return 1.25
@@ -220,17 +235,24 @@ class CellRuntime:
             or payload
         )[:120]
         fp = f"{topic}|{core}"
-        ring = self._recent_emit_keys.setdefault(topic, [])
-        if fp in ring[-6:]:
-            return 0.0
-        if fp in ring:
+        with self._state_lock:
+            ring = self._recent_emit_keys.get(topic)
+            if ring is None:
+                ring = []
+                self._recent_emit_keys[topic] = ring
+            self._recent_emit_keys.move_to_end(topic)
+            while len(self._recent_emit_keys) > 256:
+                self._recent_emit_keys.popitem(last=False)
+            if fp in ring[-6:]:
+                return 0.0
+            if fp in ring:
+                ring.append(fp)
+                if len(ring) > 32:
+                    del ring[:-32]
+                return 0.25
             ring.append(fp)
             if len(ring) > 32:
                 del ring[:-32]
-            return 0.25
-        ring.append(fp)
-        if len(ring) > 32:
-            del ring[:-32]
         return 1.2 if topic in USER_OUTPUT_TOPICS else 1.0
 
     def _handle_user_output(self, signal: Signal) -> list[Signal]:
@@ -286,6 +308,12 @@ class CellRuntime:
                         removed_files += 1
                     except OSError:
                         pass
+        alive_ids = {c.cell_id for c in self.store.alive_cells()}
+        with self._state_lock:
+            for stale_id in [cid for cid in self._recent_input_keys if cid not in alive_ids]:
+                self._recent_input_keys.pop(stale_id, None)
+            for stale_id in [cid for cid in self._code_cache if cid not in alive_ids]:
+                self._code_cache.pop(stale_id, None)
         stats["dead_files"] = removed_files
         return stats
 
@@ -297,7 +325,8 @@ class CellRuntime:
             if not code_file.exists():
                 continue
             code = code_file.read_text(encoding="utf-8")
-            self._code_cache[cell.cell_id] = code
+            with self._state_lock:
+                self._code_cache[cell.cell_id] = code
             self.bus.mount(
                 cell.cell_id,
                 cell.subscribes,
@@ -320,13 +349,17 @@ class CellRuntime:
                     res_uid, org_id, cell.cell_id, signal.topic, signal_id=signal.id, ts=signal.ts
                 )
                 if not claimed:
-                    self.exclusive_contested_skips += 1
+                    with self._state_lock:
+                        self.exclusive_contested_skips += 1
                     return []
-                self.exclusive_consumed_count += 1
-            code = self._code_cache.get(cell_id)
+                with self._state_lock:
+                    self.exclusive_consumed_count += 1
+            with self._state_lock:
+                code = self._code_cache.get(cell_id)
             if not code and cell.code_path:
                 code = Path(cell.code_path).read_text(encoding="utf-8")
-                self._code_cache[cell_id] = code
+                with self._state_lock:
+                    self._code_cache[cell_id] = code
             if not code:
                 return []
 
@@ -460,7 +493,8 @@ class CellRuntime:
         )
         record.metabolic_rate = self.metabolism.compute_metabolic_rate(record)
         self.store.save_cell(record)
-        self._code_cache[cell_id] = code
+        with self._state_lock:
+            self._code_cache[cell_id] = code
         self.bus.mount(
             cell_id,
             record.subscribes,
@@ -490,7 +524,7 @@ class CellRuntime:
         pruned = self.metabolism.enforce_niche_caps()
         for dead_cell, _reason in pruned:
             self.bus.unmount(dead_cell.cell_id)
-            self._code_cache.pop(dead_cell.cell_id, None)
+            self._evict_cell_caches(dead_cell.cell_id)
         return True, record
 
     def replicate_cell(
@@ -500,7 +534,8 @@ class CellRuntime:
         parent = self.store.get_cell(parent_id)
         if not parent or parent.status != CellStatus.ALIVE.value or parent.immortal:
             return False, f"cannot_replicate:{parent_id}"
-        code = self._code_cache.get(parent_id)
+        with self._state_lock:
+            code = self._code_cache.get(parent_id)
         if not code and parent.code_path and Path(parent.code_path).exists():
             code = Path(parent.code_path).read_text(encoding="utf-8")
         if not code:
@@ -537,7 +572,8 @@ class CellRuntime:
         )
         child.metabolic_rate = self.metabolism.compute_metabolic_rate(child)
         self.store.save_cell(child)
-        self._code_cache[child_id] = code
+        with self._state_lock:
+            self._code_cache[child_id] = code
         self.bus.mount(
             child_id,
             child.subscribes,
@@ -655,7 +691,7 @@ class CellRuntime:
         if not cell or cell.status != CellStatus.ALIVE.value or cell.immortal:
             return False
         self.bus.unmount(cell_id)
-        self._code_cache.pop(cell_id, None)
+        self._evict_cell_caches(cell_id)
         self.metabolism.mark_apoptosed(cell, reason)
         return True
 
@@ -664,9 +700,14 @@ class CellRuntime:
         self.bus.publish(signal)
         return self.bus.drain(on_dispatch=self.store.record_signal)
 
+    def poll_sensor(self, sensor: BaseSensor) -> int:
+        for sig in sensor.poll():
+            self.bus.publish(sig)
+        return self.bus.drain(on_dispatch=self.store.record_signal)
+
     def poll_sensors(self) -> int:
         total_steps = 0
-        for sensor in self.sensors:
+        for sensor in self.snapshot_sensors():
             for sig in sensor.poll():
                 self.bus.publish(sig)
         total_steps += self.bus.drain(on_dispatch=self.store.record_signal)
@@ -676,7 +717,7 @@ class CellRuntime:
         dead = self.metabolism.basal_tick_and_gc()
         for cell, _reason in dead:
             self.bus.unmount(cell.cell_id)
-            self._code_cache.pop(cell.cell_id, None)
+            self._evict_cell_caches(cell.cell_id)
         return dead
 
     def submit_feedback(

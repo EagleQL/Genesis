@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import html as html_lib
 import re
+import threading
 import time
 import urllib.request
 import uuid
@@ -200,7 +202,8 @@ class EgglogSymbolicBrain:
         self.total_outputs_enriched: int = 0
         self.total_outputs_filtered: int = 0
         self.total_llm_rules_taught: int = 0
-        self._seen_dedup: set[str] = set()
+        self._dedup_lock = threading.Lock()
+        self._seen_dedup: OrderedDict[str, None] = OrderedDict()
 
     @staticmethod
     def _default_http_get(url: str) -> bytes:
@@ -704,12 +707,14 @@ class EgglogSymbolicBrain:
 
             if op == "Dedup":
                 fp = hashlib.sha256(f"{ctx['url']}|{ctx['title']}".lower().encode("utf-8")).hexdigest()[:16]
-                if fp in self._seen_dedup:
-                    trace.append("Dedup(dropped)")
-                    return None
-                self._seen_dedup.add(fp)
-                if len(self._seen_dedup) > 2000:
-                    self._seen_dedup = set(list(self._seen_dedup)[-1000:])
+                with self._dedup_lock:
+                    if fp in self._seen_dedup:
+                        self._seen_dedup.move_to_end(fp)
+                        trace.append("Dedup(dropped)")
+                        return None
+                    self._seen_dedup[fp] = None
+                    while len(self._seen_dedup) > 2000:
+                        self._seen_dedup.popitem(last=False)
                 trace.append("Dedup(pass)")
                 return ctx
 

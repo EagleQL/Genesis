@@ -10,9 +10,9 @@ import urllib.request
 from smart_cell.demo_env import LocalRSSServer
 from smart_cell.llm import LocalHeuristicBrain
 from smart_cell.runtime import CellRuntime
-from smart_cell.sensors import SystemMetricsSensor, WebhookSensor
+from smart_cell.sensors import BaseSensor, SystemMetricsSensor, WebhookSensor
 from smart_cell.stem import StemCell
-from smart_cell.types import CellRecord, CellStatus, CellTier
+from smart_cell.types import CellRecord, CellStatus, CellTier, Signal
 from smart_cell.web import ColonyController, build_lifecycle_stats, create_web_server
 
 
@@ -335,6 +335,78 @@ class WebDashboardTests(unittest.TestCase):
                 self.assertEqual(stem2.turbo.cpu_budget_pct, 30)
             finally:
                 rt2.close()
+
+    def test_push_webhook_isolates_unrelated_sensors(self) -> None:
+        class NoisySensor(BaseSensor):
+            def __init__(self) -> None:
+                self.sensor_id = "env:noisy_metrics"
+                self.poll_calls = 0
+
+            def poll(self) -> list[Signal]:
+                self.poll_calls += 1
+                return [
+                    Signal(
+                        topic="env.sys.metrics",
+                        source=self.sensor_id,
+                        payload={"pressure_flags": ["high_load"], "load_1m": 9.5},
+                    )
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            wh = WebhookSensor()
+            noisy = NoisySensor()
+            rt.register_sensor(wh)
+            rt.register_sensor(noisy)
+            stem = StemCell(rt, LocalHeuristicBrain())
+            ctrl = ColonyController(rt, stem, webhook_sensor=wh, auto_start=False)
+            try:
+                res = ctrl.push_webhook("deploy", {"title": "Canary", "severity": "critical"})
+                self.assertEqual(res["topic"], "env.webhook.deploy")
+                self.assertEqual(noisy.poll_calls, 0)
+                recent_topics = [s["topic"] for s in rt.store.recent_signals(limit=10)]
+                self.assertIn("env.webhook.deploy", recent_topics)
+                self.assertNotIn("env.sys.metrics", recent_topics)
+            finally:
+                ctrl.stop()
+                rt.close()
+
+    def test_lazy_sse_broadcast_skips_state_build_without_subscribers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            wh = WebhookSensor()
+            rt.register_sensor(wh)
+            stem = StemCell(rt, LocalHeuristicBrain())
+            ctrl = ColonyController(rt, stem, webhook_sensor=wh, auto_start=False)
+            try:
+                calls = 0
+                orig_get_state = ctrl.get_state
+
+                def counted_get_state() -> dict:
+                    nonlocal calls
+                    calls += 1
+                    return orig_get_state()
+
+                ctrl.get_state = counted_get_state  # type: ignore[method-assign]
+
+                # Without SSE subscribers, mutating endpoints must not compute full get_state()
+                ctrl.push_webhook("ping", {"title": "hi"})
+                ctrl.trigger_poll(auto_evolve=False)
+                ctrl.set_control(hourly_llm_limit=7)
+                self.assertEqual(calls, 0)
+
+                # Once an SSE subscriber attaches, mutations compute and broadcast state
+                q = ctrl.subscribe_sse()
+                try:
+                    ctrl.push_webhook("ping2", {"title": "hello"})
+                    self.assertEqual(calls, 1)
+                    frame = q.get_nowait()
+                    self.assertTrue(frame.startswith("event: state\ndata: {"))
+                finally:
+                    ctrl.unsubscribe_sse(q)
+            finally:
+                ctrl.stop()
+                rt.close()
 
 
 if __name__ == "__main__":
