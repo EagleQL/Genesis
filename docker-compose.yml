@@ -57,9 +57,11 @@ services:
     volumes:
       - smart_cell_state:/workspace/state
       - smart_cell_env:/workspace/sandbox_env
-      # Optional read-only host mounts:
-      # - /path/to/host/inbox:/mnt/inbox:ro
-      # - /path/to/host/repo:/mnt/repo:ro
+      # Strictly READ-ONLY host environment mounts (kernel-enforced :ro — zero write possible!)
+      - /Users/phoenix/Documents/workspace:/mnt/host_workspace:ro
+      - /Users/phoenix/Downloads:/mnt/host_downloads:ro
+      # Dedicated isolated deliverable output folder on host (written reports & briefs land here)
+      - /Users/phoenix/Documents/zaowu-outputs:/mnt/zaowu_outputs:rw
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
@@ -80,6 +82,10 @@ services:
       SMART_CELL_REAL_FIREHOSE: ${SMART_CELL_REAL_FIREHOSE:-true}
       SMART_CELL_STIMULUS_INTENSITY: ${SMART_CELL_STIMULUS_INTENSITY:-off}
       TRACKER_LLM_API_URL: ${TRACKER_LLM_API_URL:-}
+      SMART_CELL_HOST_WORKSPACE: /mnt/host_workspace
+      SMART_CELL_HOST_DOWNLOADS: /mnt/host_downloads
+      SMART_CELL_HOST_OUTPUTS: /mnt/zaowu_outputs
+      SMART_CELL_WORK_CADENCE_SEC: ${SMART_CELL_WORK_CADENCE_SEC:-3600}
     command:
       - serve
       - --host=0.0.0.0

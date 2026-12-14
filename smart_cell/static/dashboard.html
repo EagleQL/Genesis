@@ -1086,6 +1086,29 @@
 
     <!-- VIEW 5.8: HUMAN-DELEGATED MISSIONS & LLM EXOCORTEX -->
     <section id="view-missions" class="view">
+      <div class="card" style="border-color:rgba(52,211,153,0.5);">
+        <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+          <span>📦 生物体自主发现与每小时真实工作产出（只读观测宿主机 · 自动落盘 &amp; Webhook 推送）</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button style="border-color:#2dd4bf;color:#2dd4bf;" onclick="triggerWorkDiscover()">🔍 自主发现可效劳事项</button>
+            <button class="primary" onclick="triggerWorkDeliver()">📦 立即生成并推送小时报告</button>
+          </div>
+        </div>
+        <div class="card-bd">
+          <div id="workEngineStatusBar" class="spec-bar mono" style="margin-bottom:10px;border-color:rgba(52,211,153,0.4);background:rgba(52,211,153,0.06);"></div>
+          <div class="grid-2">
+            <div>
+              <div class="muted" style="font-size:11.5px;margin-bottom:6px;font-weight:600;">💡 生物体自发提议的工作机会（Rust egglog 自主推导，非硬编码指定）</div>
+              <div id="workOppsPane" class="scroll-pane" style="max-height:220px;"></div>
+            </div>
+            <div>
+              <div class="muted" style="font-size:11.5px;margin-bottom:6px;font-weight:600;">📄 最新小时产出交付物（已同步至 ~/Documents/zaowu-outputs/LATEST_BRIEF.md）</div>
+              <div id="workDeliverPane" class="scroll-pane" style="max-height:220px;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="card" style="border-color:rgba(88,166,255,0.5);">
         <div class="card-hd">
           <span data-i18n="msnTitle">🎯 人类委托任务市场 · LLM 高阶外脑兜底（谁帮人类干活好，谁的族群就繁衍壮大）</span>
@@ -4826,6 +4849,7 @@ function render(s) {
   renderMacroEcology(s.organisms || [], s.macro_ecology || null, s.speciation || null, s.biosphere || null, s.codex && s.codex.pyramid, s.atoms || null, s.verification || null, s.exclusive_consumption || null, s.db_stats || null, s.symbolic || null);
   renderCodexAndChronicle(s.codex || null, s.organisms || []);
   renderMissions(s.missions || [], s.organisms || [], s.macro_ecology && s.macro_ecology.season);
+  renderWorkEngine(s.work_engine || null);
   renderAgency(s.agency || null);
   THEATER.sync(s);
   renderSources(s.sources || []);
@@ -6486,6 +6510,55 @@ async function triggerPrivilegedEvo(orgId) {
   } catch (e) { toast(e.message); }
 }
 
+async function triggerWorkDiscover() {
+  try {
+    const res = await apiPost("/api/work/discover", {});
+    toast(`🔍 生物体自主发现 ${(res.opportunities || []).length} 项可为主人效劳的工作`);
+    await fetchState();
+  } catch (e) { toast(e.message); }
+}
+
+async function triggerWorkDeliver() {
+  try {
+    toast("📦 正在协同生成小时级真实工作报告并落盘/推送...");
+    const res = await apiPost("/api/work/deliver", { allow_llm_polish: true, push_webhook: true });
+    toast(res.summary || "报告已生成交付");
+    await fetchState();
+  } catch (e) { toast(e.message); }
+}
+
+function renderWorkEngine(we) {
+  const bar = document.getElementById("workEngineStatusBar");
+  const oppEl = document.getElementById("workOppsPane");
+  const delEl = document.getElementById("workDeliverPane");
+  if (!bar || !we) return;
+  const wsOk = we.workspace_mounted ? "✅ 工作区:ro(" + (we.workspace_projects_count || 0) + "项目)" : "⏳ 工作区未挂载";
+  const dlOk = we.downloads_mounted ? "✅ 下载目录:ro(7天" + (we.downloads_7d_count || 0) + "项)" : "⏳ 下载目录未挂载";
+  const nextMin = Math.ceil((we.next_delivery_in_sec || 0) / 60);
+  bar.innerHTML =
+    `<span style="color:#34d399;font-weight:700;">🔒 宿主机只读观测</span>` +
+    `<span>${wsOk} · ${dlOk} · 产出目录 <code>~/Documents/zaowu-outputs</code> · 每小时自动滚动交付${we.last_delivery_ts ? '（下次约 ' + nextMin + ' 分钟后）' : '（就绪）'}</span>`;
+  if (oppEl) {
+    const opps = we.opportunities || [];
+    oppEl.innerHTML = opps.length ? opps.map(op =>
+      `<div class="cap-item" style="margin-bottom:6px;border-left:3px solid #2dd4bf;">` +
+        `<div class="cap-title"><span style="color:#2dd4bf;font-weight:700;">${esc(op.title)}</span><span class="mono muted">${esc(op.proposer_org_name)}</span></div>` +
+        `<div class="muted" style="font-size:11.5px;margin-top:2px;">${esc(op.rationale)}</div>` +
+      `</div>`
+    ).join("") : `<div class="muted">点击「自主发现可效劳事项」让生物体扫描只读工作区与下载目录提出工作提案。</div>`;
+  }
+  if (delEl) {
+    const hist = we.recent_deliverables || [];
+    delEl.innerHTML = hist.length ? hist.map(d =>
+      `<div class="cap-item" style="margin-bottom:6px;border-left:3px solid #3fb950;">` +
+        `<div class="cap-title"><span style="color:#3fb950;font-weight:700;">📄 ${esc(d.ts_str)} · 自主提案 ${d.opportunities_count} 项</span><span class="mono muted">${d.webhook && d.webhook.sent ? '📡 已推Webhook' : '💾 仅落盘'} · ${d.bytes}B</span></div>` +
+        `<div class="mono muted" style="font-size:10.5px;margin-top:2px;">${esc(d.host_file || d.sandbox_file || '')}</div>` +
+        `<div style="font-size:11.5px;margin-top:4px;white-space:pre-wrap;color:#c9d1d9;">${esc((d.preview || '').slice(0, 260))}...</div>` +
+      `</div>`
+    ).join("") : `<div class="muted">尚无小时产出记录，点击上方「立即生成并推送小时报告」体验首份交付。</div>`;
+  }
+}
+
 async function triggerSymbolicReason() {
   try {
     const res = await apiPost("/api/symbolic/reason", { force: true });
@@ -6713,7 +6786,7 @@ function renderMacroEcology(organisms, macro, specMeta, biosphere, pyramid, atom
   const ePane = document.getElementById("macroEvPane");
   if (ePane) {
     ePane.innerHTML = evs.length ? evs.map(e => {
-      const map = { symbolic_evolved: ["🦀 egglog 符号自省合成", "#fb923c"], atom_converged: ["⚛️ 原子功能收敛", "#bc8cff"], llm_verified: ["⚖️ LLM 真实价值验真", "#3fb950"], privileged_llm_evolve: ["⚡ 特权无视限额进化", "#fbbf24"], privilege_granted: ["⚡ 授予LLM特权", "#fbbf24"], privilege_revoked: ["🔒 收回LLM特权", "#94a3b8"], reproduce: ["🌱 繁衍", "var(--ok)"], stress_reproduce: ["🚨 应激繁殖", "#34d399"], sensory_evolved: ["👁️ 感官器官进化", "#2dd4bf"], sensory_source_discovered: ["🔍 感官自主寻源", "#58a6ff"], sensory_optimized: ["⚙️ 感官器官自优化", "#fbbf24"], divergent_speciation: ["🌿 分支新种萌芽", "#fbbf24"], species_established: ["🌟 稳定新物种确立", "#34d399"], mutant_maladapted: ["🧪 变异不适应消亡", "#f85149"], mutation_declined: ["🪨 守成拒绝变异", "#94a3b8"], viral_dna_feedback: ["🦠 递质病毒DNA注入", "#f472b6"], genomic_immunity: ["🛡 基因稳态排异", "#38bdf8"], viral_dna_blocked: ["🛡 免疫拦截病毒DNA", "#2dd4bf"], abiotic_hibernation: ["🌍 资源节流休眠", "#38bdf8"], speciate: ["🧬 物种变异", "var(--purple)"], trait_evolve: ["✨ 形态/能力进化", "#fbbf24"], symbiosis: ["🤝 共生", "#2dd4bf"], predate_digest: ["🦁 捕食消化", "#f85149"], cannibalism: ["🩸 同类相食", "#ff4d6d"], conspecific_kill: ["⚔️ 同类相残", "#ff6b6b"], hunt_escaped: ["💨 猎物逃脱", "#2dd4bf"], defense_evolve: ["🛡 红皇后防御进化", "#fbbf24"], famine: ["⚠️ 饥荒惩罚", "var(--err)"], hibernation_enter: ["❄️ 深度冬眠", "#79c0ff"], hibernation_wake: ["☀️ 休眠苏醒", "#3fb950"], thanatosis_enter: ["🪦 假死保命", "#94a3b8"], thanatosis_fooled: ["🎭 假死瞒天过海", "#cbd5e1"], thanatosis_wake: ["💓 假死苏醒", "#3fb950"], hunger_forage_boost: ["🧭 饥饿加速觅食", "#2dd4bf"], hunger_distress: ["🆘 缺粮求援", "var(--err)"], token_frugality: ["🔋 Token 节流进化", "var(--purple)"], endosymbiosis: ["🦠 全体内共生", "#34d399"], predate_unit: ["🧲 单元掠夺", "#f0883e"], dna_steal: ["🧬 DNA 掠夺", "#bc8cff"], dna_inject: ["💉 DNA 注入", "#f472b6"], counterbalance: ["⚖️ 闭环制衡", "#79c0ff"], mission_done: ["🎯 任务交付", "var(--accent)"], mission_reward: ["👍 达尔文奖励", "var(--ok)"], mission_penalty: ["👎 淘汰压", "var(--err)"], compete: ["⚔️ 竞争", "var(--warn)"], extinct: ["☠️ 淘汰灭绝", "var(--err)"] };
+      const map = { work_delivered: ["📦 真实工作产出交付", "#34d399"], symbolic_evolved: ["🦀 egglog 符号自省合成", "#fb923c"], atom_converged: ["⚛️ 原子功能收敛", "#bc8cff"], llm_verified: ["⚖️ LLM 真实价值验真", "#3fb950"], privileged_llm_evolve: ["⚡ 特权无视限额进化", "#fbbf24"], privilege_granted: ["⚡ 授予LLM特权", "#fbbf24"], privilege_revoked: ["🔒 收回LLM特权", "#94a3b8"], reproduce: ["🌱 繁衍", "var(--ok)"], stress_reproduce: ["🚨 应激繁殖", "#34d399"], sensory_evolved: ["👁️ 感官器官进化", "#2dd4bf"], sensory_source_discovered: ["🔍 感官自主寻源", "#58a6ff"], sensory_optimized: ["⚙️ 感官器官自优化", "#fbbf24"], divergent_speciation: ["🌿 分支新种萌芽", "#fbbf24"], species_established: ["🌟 稳定新物种确立", "#34d399"], mutant_maladapted: ["🧪 变异不适应消亡", "#f85149"], mutation_declined: ["🪨 守成拒绝变异", "#94a3b8"], viral_dna_feedback: ["🦠 递质病毒DNA注入", "#f472b6"], genomic_immunity: ["🛡 基因稳态排异", "#38bdf8"], viral_dna_blocked: ["🛡 免疫拦截病毒DNA", "#2dd4bf"], abiotic_hibernation: ["🌍 资源节流休眠", "#38bdf8"], speciate: ["🧬 物种变异", "var(--purple)"], trait_evolve: ["✨ 形态/能力进化", "#fbbf24"], symbiosis: ["🤝 共生", "#2dd4bf"], predate_digest: ["🦁 捕食消化", "#f85149"], cannibalism: ["🩸 同类相食", "#ff4d6d"], conspecific_kill: ["⚔️ 同类相残", "#ff6b6b"], hunt_escaped: ["💨 猎物逃脱", "#2dd4bf"], defense_evolve: ["🛡 红皇后防御进化", "#fbbf24"], famine: ["⚠️ 饥荒惩罚", "var(--err)"], hibernation_enter: ["❄️ 深度冬眠", "#79c0ff"], hibernation_wake: ["☀️ 休眠苏醒", "#3fb950"], thanatosis_enter: ["🪦 假死保命", "#94a3b8"], thanatosis_fooled: ["🎭 假死瞒天过海", "#cbd5e1"], thanatosis_wake: ["💓 假死苏醒", "#3fb950"], hunger_forage_boost: ["🧭 饥饿加速觅食", "#2dd4bf"], hunger_distress: ["🆘 缺粮求援", "var(--err)"], token_frugality: ["🔋 Token 节流进化", "var(--purple)"], endosymbiosis: ["🦠 全体内共生", "#34d399"], predate_unit: ["🧲 单元掠夺", "#f0883e"], dna_steal: ["🧬 DNA 掠夺", "#bc8cff"], dna_inject: ["💉 DNA 注入", "#f472b6"], counterbalance: ["⚖️ 闭环制衡", "#79c0ff"], mission_done: ["🎯 任务交付", "var(--accent)"], mission_reward: ["👍 达尔文奖励", "var(--ok)"], mission_penalty: ["👎 淘汰压", "var(--err)"], compete: ["⚔️ 竞争", "var(--warn)"], extinct: ["☠️ 淘汰灭绝", "var(--err)"] };
       const [tag, col] = map[e.kind] || [e.kind, "var(--accent)"];
       return `<div class="cap-item" style="margin-bottom:7px;border-left:3px solid ${col};">` +
         `<div class="cap-title"><span style="color:${col};font-weight:700;">${tag}</span><span class="mono muted">${esc(fmtTs(e.ts))}</span></div>` +

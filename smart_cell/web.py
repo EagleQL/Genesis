@@ -24,8 +24,10 @@ from .speciation import (
     SpeciationEngine,
     build_organisms_hierarchy,
 )
+from .host_observer import HostDownloadsSensor, HostWorkspaceSensor
 from .symbolic_engine import EgglogSymbolicBrain
 from .verification_loop import VerificationAndPrivilegeEngine
+from .work_engine import AutonomousWorkEngine
 from .llm import get_model_rates
 from .runtime import CellRuntime
 from .sensors import (
@@ -565,6 +567,8 @@ class ColonyController:
         webhook_sensor: WebhookSensor | None = None,
         stimulus_sensor: EnvironmentStimulusSensor | None = None,
         sensory_system: AutopoieticSensorySystem | None = None,
+        workspace_sensor: HostWorkspaceSensor | None = None,
+        downloads_sensor: HostDownloadsSensor | None = None,
         poll_interval_s: float = 3.0,
         evolve_every: int = 2,
         auto_start: bool = True,
@@ -622,6 +626,13 @@ class ColonyController:
         self.runtime.symbolic_enricher = self.symbolic.enrich_output_payload
         self.verifier = VerificationAndPrivilegeEngine(
             self.runtime, stem=self.stem, missions=self.missions, symbolic=self.symbolic
+        )
+        self.work_engine = AutonomousWorkEngine(
+            self.runtime,
+            workspace_sensor=workspace_sensor,
+            downloads_sensor=downloads_sensor,
+            agency=self.agency,
+            missions=self.missions,
         )
         self.last_forage: dict[str, Any] | None = None
         self.last_exploration: dict[str, Any] | None = None
@@ -892,7 +903,7 @@ class ColonyController:
                             self._broadcast("state", self.get_state())
                     except Exception:
                         pass
-                # Low-frequency LLM verification & privileged quota-bypass evolution (15m / 10m cooldowns + daily cap)
+                # Low-frequency LLM verification, privileged bypass evolution, and hourly autonomous work delivery
                 if eco_tick % 5 == 0:
                     try:
                         vr = self.verifier.run_verification_cycle(force=False)
@@ -900,6 +911,13 @@ class ColonyController:
                             self._broadcast("state", self.get_state())
                         pe = self.verifier.run_privileged_llm_evolution(force=False)
                         if pe.get("ok"):
+                            self._broadcast("state", self.get_state())
+                    except Exception:
+                        pass
+                    try:
+                        self.work_engine.discover_opportunities()
+                        wd = self.work_engine.produce_hourly_deliverable(force=False)
+                        if wd.get("ok"):
                             self._broadcast("state", self.get_state())
                     except Exception:
                         pass
@@ -1724,6 +1742,7 @@ class ColonyController:
                 "atoms": self.atoms.summary(),
                 "symbolic": self.symbolic.status(),
                 "verification": self.verifier.status(),
+                "work_engine": self.work_engine.status(),
                 "exclusive_consumption": {
                     **self.runtime.store.consumption_stats(),
                     "session_consumed": self.runtime.exclusive_consumed_count,
@@ -2185,6 +2204,33 @@ def create_web_server(
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
+                self._send_json(200 if res.get("ok") else 422, res)
+                return
+
+            if path == "/api/work/discover":
+                st_cur = controller.get_state()
+                res = controller.work_engine.discover_opportunities(human_mirror=st_cur.get("human_mirror"))
+                controller._broadcast("state", controller.get_state())
+                self._send_json(200, {
+                    "ok": True,
+                    "elapsed_us": res["elapsed_us"],
+                    "workspace_available": res["workspace_available"],
+                    "downloads_available": res["downloads_available"],
+                    "opportunities": res["opportunities"],
+                })
+                return
+
+            if path == "/api/work/deliver":
+                st_cur = controller.get_state()
+                allow_llm = bool(body.get("allow_llm_polish", True))
+                push_wh = bool(body.get("push_webhook", True))
+                res = controller.work_engine.produce_hourly_deliverable(
+                    human_mirror=st_cur.get("human_mirror"),
+                    allow_llm_polish=allow_llm,
+                    push_webhook=push_wh,
+                    force=True,
+                )
+                controller._broadcast("state", controller.get_state())
                 self._send_json(200 if res.get("ok") else 422, res)
                 return
 

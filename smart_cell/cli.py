@@ -19,6 +19,7 @@ from .sensors import (
     WebhookSensor,
 )
 from .stem import DEFAULT_GOAL, StemCell
+from .host_observer import HostDownloadsSensor, HostWorkspaceSensor
 from .sensory_organs import AutopoieticSensorySystem
 from .stimulus import EnvironmentStimulusSensor
 from .types import UserOutput
@@ -204,6 +205,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
     stimulus_sensor = EnvironmentStimulusSensor(intensity=stim_level)
     runtime.register_sensor(stimulus_sensor)
 
+    ws_sensor: HostWorkspaceSensor | None = None
+    dl_sensor: HostDownloadsSensor | None = None
+    ws_env = os.environ.get("SMART_CELL_HOST_WORKSPACE", "").strip()
+    dl_env = os.environ.get("SMART_CELL_HOST_DOWNLOADS", "").strip()
+    if ws_env and Path(ws_env).exists() and not args.demo_seed:
+        ws_sensor = HostWorkspaceSensor(ws_env)
+        runtime.register_sensor(ws_sensor)
+    if dl_env and Path(dl_env).exists() and not args.demo_seed:
+        dl_sensor = HostDownloadsSensor(dl_env)
+        runtime.register_sensor(dl_sensor)
+
     try:
         if args.demo_seed:
             demo_env = SandboxDemoEnvironment(args.env_dir)
@@ -227,6 +239,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             webhook_sensor=webhook_sensor,
             stimulus_sensor=stimulus_sensor,
             sensory_system=sensory_system if not args.demo_seed else None,
+            workspace_sensor=ws_sensor,
+            downloads_sensor=dl_sensor,
             poll_interval_s=args.interval,
             evolve_every=args.evolve_every,
             auto_start=not args.paused,

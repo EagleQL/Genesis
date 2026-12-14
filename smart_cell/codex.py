@@ -81,7 +81,7 @@ def classify_signal_guild(topic: str, payload: dict[str, Any] | None = None) -> 
         or any(k in txt for k in ("steam", "esport", "gaming", "xbox", "playstation", "nintendo", "游戏", "电竞", "通关", "副本", "对局", "黑神话"))
     ):
         return "game_feeder"
-    if tp.startswith(("env.human", "env.inbox", "env.dev.git", "env.world.code", "env.agency", "user.")):
+    if tp.startswith(("env.human", "env.host", "env.inbox", "env.dev.git", "env.world.code", "env.agency", "user.")):
         return "human_work_feeder"
     if tp.startswith(("env.sys", "env.dev.log", "env.biosphere", "env.world.earth", "env.security")):
         return "system_feeder"
@@ -217,6 +217,7 @@ _CHRONICLE_CATEGORY_MAP: dict[str, str] = {
     "privilege_granted": "evolution",
     "privilege_revoked": "survival",
     "symbolic_evolved": "evolution",
+    "work_delivered": "evolution",
 }
 
 
