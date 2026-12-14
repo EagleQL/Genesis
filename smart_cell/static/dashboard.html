@@ -2025,7 +2025,7 @@ async function sendWebhookAndEvolve() {
 async function sendFeedback(outputId, score) {
   const L = t();
   const r = await apiPost("/api/feedback", { output_id: outputId, score: score, note: score > 0 ? L.fbNotePos : L.fbNoteNeg });
-  if (r && r.ok) toast(L.toastFeedback(score, r.affected || []));
+  if (r && r.ok) toast(r.already ? (LANG === "zh" ? "该产出已评价，每个产出只计一次" : "Already rated — one vote per output") : L.toastFeedback(score, r.affected || []));
 }
 
 function switchTab(tab) {

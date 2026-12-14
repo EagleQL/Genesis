@@ -757,6 +757,9 @@ class CellRuntime:
         out = self.store.get_output(output_id)
         if not out:
             return False, []
+        # One human verdict per output — idempotent, prevents infinite +1/-1 energy farming
+        if self.store.has_feedback(output_id):
+            return False, []
         self.store.record_feedback(output_id, score, note)
         affected = self.metabolism.apply_feedback(out.trace_id, score, note)
         self.ingest_signal(

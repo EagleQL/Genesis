@@ -840,6 +840,14 @@ class StateStore:
             )
             self.conn.commit()
 
+    def has_feedback(self, output_id: str) -> bool:
+        """True once a human has already rated this output (one vote per output)."""
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT 1 FROM feedback WHERE output_id = ? LIMIT 1", (output_id,)
+            ).fetchone()
+        return r is not None
+
     def recent_feedback(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
