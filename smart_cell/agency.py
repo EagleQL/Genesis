@@ -1092,12 +1092,18 @@ class OrganismAgency:
             "ts": int(ts),
             "highlights": [
                 {
+                    "output_id": _out_field(o, "output_id") or _out_field(o, "id"),
+                    "trace_id": _out_field(o, "trace_id"),
                     "title": _out_field(o, "title"),
                     "severity": _out_field(o, "severity"),
                     "topic": _out_field(o, "topic"),
                 }
                 for o in outputs
             ],
+            "feedback_hint": (
+                "如本条对你有用，请回复 +1；无用/噪音请回复 -1，并附上对应 output_id，"
+                "我们会将其转化为细胞能量奖惩。"
+            ),
         }
         return self._render_template_value(tpl, ctx)
 
@@ -1677,12 +1683,18 @@ class OrganismAgency:
             "note": custom_note or "造物 · Genesis 生命体主动情报推送",
             "highlights": [
                 {
+                    "output_id": _out_field(o, "output_id") or _out_field(o, "id"),
+                    "trace_id": _out_field(o, "trace_id"),
                     "title": _out_field(o, "title"),
                     "severity": _out_field(o, "severity"),
                     "topic": _out_field(o, "topic"),
                 }
                 for o in outputs
             ],
+            "feedback_hint": (
+                "如本条对你有用，请回复 +1；无用/噪音请回复 -1，并附上对应 output_id，"
+                "我们会将其转化为细胞能量奖惩。"
+            ),
             "ts": ts,
         }
         return self._execute_external_with_self_learning(
