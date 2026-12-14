@@ -1,0 +1,95 @@
+services:
+  smart-cell:
+    build: .
+    image: smart-cell:sandbox
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2048m
+    cpus: 5.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001
+    volumes:
+      - smart_cell_state:/workspace/state
+      - smart_cell_env:/workspace/sandbox_env
+      # Optional: mount host targets strictly read-only when running against real data:
+      # - /path/to/host/inbox:/mnt/inbox:ro
+      # - /path/to/host/repo:/mnt/repo:ro
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      GEMINI_BASE_URL: ${GEMINI_BASE_URL:-https://generativelanguage.googleapis.com}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OLLAMA_HOST: ${OLLAMA_HOST:-}
+      SMART_CELL_MODEL: ${SMART_CELL_MODEL:-}
+      SMART_CELL_INPUT_PRICE_PER_1M: ${SMART_CELL_INPUT_PRICE_PER_1M:-}
+      SMART_CELL_OUTPUT_PRICE_PER_1M: ${SMART_CELL_OUTPUT_PRICE_PER_1M:-}
+      SMART_CELL_DAILY_USD_BUDGET: ${SMART_CELL_DAILY_USD_BUDGET:-1.0}
+      SMART_CELL_HOURLY_LLM_LIMIT: ${SMART_CELL_HOURLY_LLM_LIMIT:-0}
+      SMART_CELL_CPU_BUDGET_PCT: ${SMART_CELL_CPU_BUDGET_PCT:-50}
+      SMART_CELL_PURE_CODE_INTERVAL: ${SMART_CELL_PURE_CODE_INTERVAL:-1.2}
+      SMART_CELL_THINKING_BUDGET: ${SMART_CELL_THINKING_BUDGET:-512}
+
+  smart-cell-ui:
+    build: .
+    image: smart-cell:sandbox
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2048m
+    cpus: 5.0
+    ports:
+      - "127.0.0.1:${SMART_CELL_PORT:-37429}:37429"
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001
+    volumes:
+      - smart_cell_state:/workspace/state
+      - smart_cell_env:/workspace/sandbox_env
+      # Optional read-only host mounts:
+      # - /path/to/host/inbox:/mnt/inbox:ro
+      # - /path/to/host/repo:/mnt/repo:ro
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      GEMINI_BASE_URL: ${GEMINI_BASE_URL:-https://generativelanguage.googleapis.com}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OLLAMA_HOST: ${OLLAMA_HOST:-}
+      SMART_CELL_MODEL: ${SMART_CELL_MODEL:-}
+      SMART_CELL_INPUT_PRICE_PER_1M: ${SMART_CELL_INPUT_PRICE_PER_1M:-}
+      SMART_CELL_OUTPUT_PRICE_PER_1M: ${SMART_CELL_OUTPUT_PRICE_PER_1M:-}
+      SMART_CELL_DAILY_USD_BUDGET: ${SMART_CELL_DAILY_USD_BUDGET:-1.0}
+      SMART_CELL_HOURLY_LLM_LIMIT: ${SMART_CELL_HOURLY_LLM_LIMIT:-0}
+      SMART_CELL_CPU_BUDGET_PCT: ${SMART_CELL_CPU_BUDGET_PCT:-50}
+      SMART_CELL_PURE_CODE_INTERVAL: ${SMART_CELL_PURE_CODE_INTERVAL:-1.2}
+      SMART_CELL_THINKING_BUDGET: ${SMART_CELL_THINKING_BUDGET:-512}
+      SMART_CELL_REAL_FIREHOSE: ${SMART_CELL_REAL_FIREHOSE:-true}
+      SMART_CELL_STIMULUS_INTENSITY: ${SMART_CELL_STIMULUS_INTENSITY:-off}
+      TRACKER_LLM_API_URL: ${TRACKER_LLM_API_URL:-}
+    command:
+      - serve
+      - --host=0.0.0.0
+      - --port=37429
+      - --driver=auto
+      - --sys-metrics
+      - --interval=8
+      - --evolve-every=1
+      - --state-dir=/workspace/state
+
+volumes:
+  smart_cell_state:
+  smart_cell_env:

@@ -1,0 +1,853 @@
+from __future__ import annotations
+
+import hashlib
+import html as html_lib
+import re
+import time
+import urllib.request
+import uuid
+from typing import Any, Callable
+
+import egglog.bindings as egg_b
+
+from .explorer import is_safe_public_url
+from .runtime import CellRuntime
+from .types import CellStatus, Signal
+
+USER_AGENT = "Zaowu-Genesis-Egglog/1.0"
+
+# Core homoiconic S-expression algebra + algebraic rewrite rules + Datalog symbolic inference
+# Executed natively inside Rust egglog (zero GPU, zero LLM tokens, microsecond fixpoint!)
+EGGLOG_CORE_PRELUDE = """
+; ─── 1. Homoiconic S-Expression Skill Pipeline Algebra ───
+(datatype Pipe
+  (Raw String)
+  (Clean Pipe)
+  (Dedup Pipe)
+  (FilterNovel Pipe i64)
+  (FetchBody Pipe)
+  (ExtractBullets Pipe i64)
+  (CrossCorrelate Pipe)
+  (ScoreOwner Pipe String)
+  (EmitDigest Pipe String))
+
+; ─── 2. E-Graph Algebraic Equivalence & Cost-Optimal Rewrites ───
+; Idempotence: eliminate duplicate stages automatically
+(rewrite (Clean (Clean x)) (Clean x))
+(rewrite (Dedup (Dedup x)) (Dedup x))
+(rewrite (FetchBody (FetchBody x)) (FetchBody x))
+(rewrite (CrossCorrelate (CrossCorrelate x)) (CrossCorrelate x))
+(rewrite (ScoreOwner (ScoreOwner x g1) g2) (ScoreOwner x g2))
+
+; Filter & extraction fusion
+(rewrite (FilterNovel (FilterNovel x a) b) (FilterNovel x (max a b)))
+(rewrite (ExtractBullets (ExtractBullets x a) b) (ExtractBullets x (min a b)))
+
+; Cost-saving hoist (:subsume guarantees Rust E-Graph NEVER extracts wasteful post-fetch filters!):
+(rewrite (Dedup (FetchBody x)) (FetchBody (Dedup x)) :subsume)
+(rewrite (FilterNovel (FetchBody x) n) (FetchBody (FilterNovel x n)) :subsume)
+(rewrite (Clean (Dedup x)) (Dedup (Clean x)) :subsume)
+
+; Canonical ordering of enrichment stages
+(rewrite (ExtractBullets (CrossCorrelate x) n) (CrossCorrelate (ExtractBullets x n)) :subsume)
+
+; ─── 3. Datalog Multi-Hop Symbolic Knowledge & Autonomous Upgrade Deduction ───
+(relation org_verdict (String String i64))
+(relation org_guild (String String))
+(relation org_has_op (String String))
+(relation owner_focus (String))
+(relation need_upgrade (String String String))
+
+; Rule 1: Negative LLM verification citing shallow headline -> auto-compile FetchBody + ExtractBullets!
+(rule ((org_verdict o "shallow_headline" s) (< s 0))
+      ((need_upgrade o "insert_fetch_and_bullets" "验真指出仅复述标题无正文要点，Datalog规则自动注入FetchBody+ExtractBullets")))
+
+; Rule 2: Negative verification citing redundancy/noise -> auto-compile Dedup + FilterNovel!
+(rule ((org_verdict o "redundant_noise" s) (< s 0))
+      ((need_upgrade o "insert_dedup_and_novelty" "验真指出同质重复噪音，Datalog规则自动注入Dedup+FilterNovel(60)")))
+
+; Rule 3: Negative verification citing missing context/analysis -> auto-compile CrossCorrelate!
+(rule ((org_verdict o "missing_context" s) (< s 0))
+      ((need_upgrade o "insert_cross_correlate" "验真指出缺乏跨事件洞察分析，Datalog规则自动注入CrossCorrelate")))
+
+; Rule 4: Organism matches owner's active focus guild -> align ScoreOwner automatically!
+(rule ((org_guild o g) (owner_focus g))
+      ((need_upgrade o "align_owner_score" "命中主人当前活跃习惯食谱，Datalog规则自动加挂ScoreOwner相关性评分")))
+"""
+
+
+def _esc_str(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")[:180]
+
+
+def parse_sexpr(text: str) -> Any:
+    """Minimal safe S-expression parser for homoiconic egglog Pipe terms."""
+    tokens = re.findall(r'"(?:\\.|[^"\\])*"|\(|\)|[^\s()]+', text.strip())
+    if not tokens:
+        raise ValueError("empty_sexpr")
+    pos = 0
+
+    def _read() -> Any:
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ValueError("unexpected_eof")
+        tok = tokens[pos]
+        pos += 1
+        if tok == "(":
+            lst = []
+            while pos < len(tokens) and tokens[pos] != ")":
+                lst.append(_read())
+            if pos >= len(tokens) or tokens[pos] != ")":
+                raise ValueError("unclosed_paren")
+            pos += 1
+            return lst
+        if tok == ")":
+            raise ValueError("unexpected_rparen")
+        if tok.startswith('"') and tok.endswith('"'):
+            return tok[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if re.fullmatch(r"-?\d+", tok):
+            return int(tok)
+        return tok
+
+    ast_node = _read()
+    return ast_node
+
+
+def format_sexpr(node: Any) -> str:
+    if isinstance(node, list):
+        return "(" + " ".join(format_sexpr(x) for x in node) + ")"
+    if isinstance(node, int):
+        return str(node)
+    if isinstance(node, str):
+        # Operators are PascalCase symbols; string args are quoted
+        return node
+    return str(node)
+
+
+def extract_ops(sexpr: str) -> set[str]:
+    """Return the set of operator symbols used in an egglog S-expression pipeline."""
+    ops: set[str] = set()
+    for m in re.finditer(r"\(([A-Z][A-Za-z0-9_]*)", sexpr):
+        ops.add(m.group(1))
+    return ops
+
+
+def default_pipeline_for_organism(org_id: str, guild_code: str = "omnivore_feeder") -> str:
+    topic_map = {
+        "system_feeder": "env.sys",
+        "web_feeder": "env.world",
+        "human_work_feeder": "env.work",
+        "game_feeder": "env.game",
+        "omnivore_feeder": "env.all",
+    }
+    raw_t = topic_map.get(guild_code, "env.all")
+    return f'(EmitDigest (Clean (Dedup (Raw "{raw_t}"))) "info")'
+
+
+def _inject_before_emit(sexpr: str, wrapper_fn: Callable[[str], str]) -> str:
+    """Safely wrap the inner pipeline expression right inside (EmitDigest <inner> "<sev>")."""
+    s = sexpr.strip()
+    m = re.match(r'^\(EmitDigest\s+(.+)\s+("[^"]*")\)$', s)
+    if m:
+        inner, sev = m.group(1).strip(), m.group(2)
+        return f"(EmitDigest {wrapper_fn(inner)} {sev})"
+    return wrapper_fn(s)
+
+
+def classify_verdict_weaknesses(verdict_zh: str, hint_zh: str, score: float) -> list[str]:
+    """Compile natural-language LLM verification verdict into structured symbolic weakness tags
+    for permanent egglog Datalog reasoning."""
+    txt = f"{verdict_zh} {hint_zh}".lower()
+    tags: list[str] = []
+    if score < 0.2:
+        if any(k in txt for k in ("复述", "标题", "原文", "要点", "展开", "浅", "无摘要", "headline", "shallow", "bullet", "body")):
+            tags.append("shallow_headline")
+        if any(k in txt for k in ("重复", "同质", "噪音", "冗余", "redundant", "duplicate", "noise")):
+            tags.append("redundant_noise")
+        if any(k in txt for k in ("分析", "洞察", "深度", "关联", "背景", "context", "analysis", "insight")):
+            tags.append("missing_context")
+        if not tags:
+            tags.append("shallow_headline")
+    elif score >= 0.55:
+        tags.append("high_value_verified")
+    return tags
+
+
+class EgglogSymbolicBrain:
+    """Rust `egglog` E-Graph + Datalog Symbolic Reasoning & Homoiconic Program Synthesis Engine.
+
+    Replaces brittle Python string edits with genuine non-neural symbolic intelligence:
+      1) Homoiconic S-expression skill pipelines optimized via Rust E-Graph equality saturation;
+      2) Multi-hop Datalog rule deduction compiling LLM verification verdicts into permanent rules;
+      3) Provable algebraic convergence of equivalent pipelines to minimum-cost canonical forms;
+      4) Real 0-token local execution of synthesized pipelines using Python atomic primitives.
+    """
+
+    def __init__(
+        self,
+        runtime: CellRuntime,
+        *,
+        fetcher: Callable[[str], bytes] | None = None,
+        cooldown_sec: float = 120.0,
+    ) -> None:
+        self.runtime = runtime
+        self._fetcher = fetcher or self._default_http_get
+        self.cooldown_sec = cooldown_sec
+        self._last_run_ts: float = 0.0
+        self.total_rewrites: int = 0
+        self.total_deductions: int = 0
+        self.total_local_executions: int = 0
+        self.total_outputs_enriched: int = 0
+        self.total_outputs_filtered: int = 0
+        self.total_llm_rules_taught: int = 0
+        self._seen_dedup: set[str] = set()
+
+    @staticmethod
+    def _default_http_get(url: str) -> bytes:
+        ok, reason = is_safe_public_url(url)
+        if not ok:
+            raise ValueError(f"blocked_url:{reason}")
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            return resp.read(192 * 1024)
+
+    def _recover_trace_context(self, trace_id: str) -> dict[str, Any]:
+        """Recover original URL/summary from the root env.* signal of the same trace_id
+        in case intermediate L1/L2/L3 cells only forwarded a terse headline."""
+        if not trace_id:
+            return {}
+        try:
+            with self.runtime.store._lock:
+                row = self.runtime.store.conn.execute(
+                    "SELECT payload FROM signals WHERE trace_id = ? ORDER BY depth ASC, ts ASC LIMIT 1",
+                    (trace_id,),
+                ).fetchone()
+            if row and row["payload"]:
+                import json as _json
+                p = _json.loads(row["payload"])
+                if isinstance(p, dict):
+                    return p
+        except Exception:
+            pass
+        return {}
+
+    def enrich_output_payload(self, signal: Signal) -> dict[str, Any] | None:
+        """Closed-loop runtime takeover: execute the emitting organism's evolved `egglog_pipeline`
+        directly on outgoing `user.digest` / `user.alert` signals at 0 tokens / 0 GPU!
+        Returns enriched payload dict, or None if the organism's symbolic Dedup/FilterNovel drops noise."""
+        payload = dict(signal.payload) if isinstance(signal.payload, dict) else {}
+        severity = str(payload.get("severity", "info")).lower()
+        src_cell = self.runtime.store.get_cell(signal.source)
+        org_id = (src_cell.organism_id if src_cell else "org_prime") or "org_prime"
+        org = self.runtime.store.get_organism(org_id)
+        if org is None:
+            return payload
+        tr = org.traits or {}
+        pipe = str(tr.get("egglog_pipeline") or "").strip()
+        if not pipe:
+            return payload
+
+        # Recover root URL/summary if intermediate cells stripped it
+        root_ctx = self._recover_trace_context(signal.trace_id)
+        exec_in = {
+            "title": str(payload.get("title") or root_ctx.get("title") or signal.topic),
+            "summary": str(payload.get("body") or payload.get("summary") or root_ctx.get("summary") or ""),
+            "body": str(payload.get("body_text") or ""),
+            "url": str(payload.get("url") or payload.get("link") or root_ctx.get("url") or root_ctx.get("link") or ""),
+            "novelty_pct": int(payload.get("novelty_pct", 80)),
+        }
+        try:
+            res = self.execute_pipeline(pipe, exec_in, topic=signal.topic)
+        except Exception:
+            return payload
+
+        if res.get("dropped"):
+            # Never silence critical alerts; drop repetitive non-critical digest noise
+            if severity == "critical":
+                return payload
+            self.total_outputs_filtered += 1
+            return None
+
+        out = res.get("output") or {}
+        enriched_body = str(out.get("digest_body") or "").strip()
+        orig_body = str(payload.get("body") or payload.get("summary") or "").strip()
+        # Upgrade body whenever egglog extracted richer bullets, body text, or cross-event correlation
+        if enriched_body and (
+            out.get("bullets")
+            or out.get("related")
+            or len(enriched_body) > len(orig_body)
+        ):
+            payload["body"] = enriched_body[:1950]
+            self.total_outputs_enriched += 1
+        if out.get("url") and not payload.get("url"):
+            payload["url"] = out["url"]
+        payload["egglog_pipeline"] = pipe
+        payload["egglog_trace"] = res.get("trace", [])
+        payload["egglog_tokens"] = 0
+        return payload
+
+    def validate_and_install_rule(
+        self,
+        rule_expr: str,
+        *,
+        organism_id: str = "org_prime",
+        rationale: str = "",
+        source: str = "llm_taught",
+    ) -> dict[str, Any]:
+        """Sandbox-validate a candidate egglog `(rule ...)` or `(rewrite ...)` inside a fresh
+        isolated Rust EGraph before persisting it to `symbolic_knowledge`."""
+        expr = rule_expr.strip()
+        if not (expr.startswith("(rule ") or expr.startswith("(rewrite ")):
+            return {"ok": False, "error": "only_rule_or_rewrite_allowed"}
+        lower = expr.lower()
+        for forbidden in ("(include", "(output", "(clear", "(delete", "(run-schedule", "(push", "(pop", "(input"):
+            if forbidden in lower:
+                return {"ok": False, "error": f"forbidden_egglog_directive:{forbidden}"}
+
+        # Validate inside a fresh isolated Rust EGraph alongside core prelude
+        try:
+            eg = egg_b.EGraph()
+            test_prog = "\n".join([
+                EGGLOG_CORE_PRELUDE,
+                expr,
+                '(let $probe (EmitDigest (FetchBody (Dedup (Clean (Raw "env.world")))) "info"))',
+                "(run 4)",
+                "(extract $probe)",
+            ])
+            eg.parse_and_run_program(test_prog)
+        except Exception as exc:
+            return {"ok": False, "error": f"egglog_validation_failed:{type(exc).__name__}:{str(exc)[:180]}"}
+
+        now = time.time()
+        rid = f"rule_{hashlib.sha256(expr.encode('utf-8')).hexdigest()[:12]}"
+        rec = {
+            "id": rid,
+            "kind": "rule",
+            "organism_id": organism_id,
+            "expr": expr,
+            "rationale": rationale[:300] or "通过 Rust egglog 沙盒校验的新符号规则",
+            "source": source,
+            "hits": 0,
+            "ts": now,
+        }
+        self.runtime.store.save_symbolic_fact(rec)
+        if source.startswith("llm"):
+            self.total_llm_rules_taught += 1
+        msg = f"🦀 egglog 符号规则习得 [{source}]：通过沙盒校验并永久载入规则 `{expr[:140]}`"
+        self.runtime.store.record_organism_event(
+            kind="symbolic_evolved",
+            actor_org_id=organism_id,
+            summary=msg,
+            details={"rule_id": rid, "expr": expr, "source": source},
+            ts=now,
+        )
+        return {"ok": True, "rule": rec, "summary": msg}
+
+    def synthesize_rule_from_llm_guidance(
+        self,
+        organism_id: str,
+        guidance_text: str,
+        *,
+        source: str = "llm_privileged",
+    ) -> dict[str, Any]:
+        """Extract an explicit `(rule ...)` / `(rewrite ...)` from LLM output if present,
+        otherwise compile the LLM's natural-language evolution guidance into a valid egglog rule!"""
+        m = re.search(r"\((?:rule|rewrite)\s+[\s\S]*\)", guidance_text.strip())
+        if m:
+            candidate = m.group(0).strip()
+            # Balance parentheses cleanly
+            depth = 0
+            end_idx = 0
+            for idx, ch in enumerate(candidate):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx + 1
+                        break
+            if end_idx > 0:
+                res = self.validate_and_install_rule(
+                    candidate[:end_idx],
+                    organism_id=organism_id,
+                    rationale=f"由特权外脑 LLM 直接教授的 egglog 规则",
+                    source=source,
+                )
+                if res.get("ok"):
+                    return res
+
+        # Structured compilation from natural-language guidance into a validated Datalog rule
+        low = guidance_text.lower()
+        if any(k in low for k in ("关联", "上下文", "趋势", "对比", "context", "correlate", "cross")):
+            rule_expr = (
+                f'(rule ((org_guild "{_esc_str(organism_id)}" g)) '
+                f'((need_upgrade "{_esc_str(organism_id)}" "insert_cross_correlate" "特权LLM编译规则：持续执行跨事件关联分析")))'
+            )
+        elif any(k in low for k in ("原文", "深度", "要点", "摘要", "body", "bullet", "deep")):
+            rule_expr = (
+                f'(rule ((org_guild "{_esc_str(organism_id)}" g)) '
+                f'((need_upgrade "{_esc_str(organism_id)}" "insert_fetch_and_bullets" "特权LLM编译规则：强制抓取原文并提炼结构化要点")))'
+            )
+        else:
+            rule_expr = (
+                f'(rule ((org_guild "{_esc_str(organism_id)}" g)) '
+                f'((need_upgrade "{_esc_str(organism_id)}" "insert_dedup_and_novelty" "特权LLM编译规则：强化去重与高新颖度筛选")))'
+            )
+        return self.validate_and_install_rule(
+            rule_expr,
+            organism_id=organism_id,
+            rationale=f"特权LLM指导编译：{guidance_text[:140]}",
+            source=source,
+        )
+
+    def optimize_pipeline_egraph(self, sexpr: str, extra_rules: list[str] | None = None) -> dict[str, Any]:
+        """Run native Rust egglog equality saturation + cost-optimal extraction on an S-expression pipeline."""
+        t0 = time.perf_counter()
+        eg = egg_b.EGraph()
+        prog_parts = [EGGLOG_CORE_PRELUDE]
+        for rule in (extra_rules or []):
+            if rule.strip().startswith("("):
+                prog_parts.append(rule.strip())
+        prog_parts.append(f"(let $pipe {sexpr.strip()})")
+        prog_parts.append("(run 8)")
+        prog_parts.append("(extract $pipe)")
+        program = "\n".join(prog_parts)
+
+        outputs = eg.parse_and_run_program(program)
+        elapsed_us = round((time.perf_counter() - t0) * 1_000_000.0, 1)
+
+        extracted = sexpr.strip()
+        cost = 0
+        for item in outputs:
+            if isinstance(item, egg_b.ExtractBest):
+                extracted = str(item).strip()
+                cost = int(item.cost)
+                break
+
+        changed = extracted != sexpr.strip()
+        if changed:
+            self.total_rewrites += 1
+        canon_id = f"eg_{hashlib.sha256(extracted.encode('utf-8')).hexdigest()[:12]}"
+        return {
+            "ok": True,
+            "input": sexpr.strip(),
+            "optimized": extracted,
+            "changed": changed,
+            "egraph_cost": cost,
+            "canonical_id": canon_id,
+            "ops": sorted(extract_ops(extracted)),
+            "elapsed_us": elapsed_us,
+        }
+
+    def check_pipelines_equivalent(self, sexpr_a: str, sexpr_b: str) -> dict[str, Any]:
+        """Use Rust egglog E-Graph equality saturation to prove whether two differently written
+        pipelines are algebraically equivalent and extract their shared optimal canonical form."""
+        eg = egg_b.EGraph()
+        prog = "\n".join([
+            EGGLOG_CORE_PRELUDE,
+            f"(let $pa {sexpr_a.strip()})",
+            f"(let $pb {sexpr_b.strip()})",
+            "(run 8)",
+            "(extract $pa)",
+            "(extract $pb)",
+        ])
+        outputs = eg.parse_and_run_program(prog)
+        extracted = [str(item).strip() for item in outputs if isinstance(item, egg_b.ExtractBest)]
+        opt_a = extracted[0] if len(extracted) > 0 else sexpr_a.strip()
+        opt_b = extracted[1] if len(extracted) > 1 else sexpr_b.strip()
+        equiv = opt_a == opt_b
+        return {
+            "equivalent": equiv,
+            "canonical_a": opt_a,
+            "canonical_b": opt_b,
+            "shared_canonical": opt_a if equiv else None,
+        }
+
+    def compile_verdict_to_fact(
+        self,
+        organism_id: str,
+        score: float,
+        verdict_zh: str,
+        hint_zh: str = "",
+        backend: str = "tracker_llm",
+    ) -> list[dict[str, Any]]:
+        """System 2 -> System 1 Compilation: convert a one-time LLM verification critique
+        into permanent egglog Datalog facts so future self-improvement runs locally at 0 tokens!"""
+        now = time.time()
+        tags = classify_verdict_weaknesses(verdict_zh, hint_zh, score)
+        score_i64 = int(round(score * 100))
+        saved: list[dict[str, Any]] = []
+        for tag in tags:
+            expr = f'(org_verdict "{_esc_str(organism_id)}" "{tag}" {score_i64})'
+            rec = {
+                "id": f"fact_{hashlib.sha256(f'{organism_id}:{tag}'.encode()).hexdigest()[:12]}",
+                "kind": "fact",
+                "organism_id": organism_id,
+                "expr": expr,
+                "rationale": f"由 {backend} 验真(分={score:+.2f})编译沉淀：{verdict_zh[:120]}",
+                "source": f"compiled:{backend}",
+                "hits": 1,
+                "ts": now,
+            }
+            self.runtime.store.save_symbolic_fact(rec)
+            saved.append(rec)
+        return saved
+
+    def bootstrap_from_verification_history(self) -> int:
+        """Seed egglog Datalog knowledge from any existing verification_runs not yet compiled."""
+        existing = self.runtime.store.list_symbolic_facts(kind="fact", limit=120)
+        if existing:
+            return 0
+        runs = self.runtime.store.list_verification_runs(limit=20)
+        count = 0
+        for r in runs:
+            facts = self.compile_verdict_to_fact(
+                organism_id=str(r["organism_id"]),
+                score=float(r["score"]),
+                verdict_zh=str(r["verdict_zh"]),
+                hint_zh=str(r.get("hint_zh", "")),
+                backend=str(r.get("backend", "tracker_llm")),
+            )
+            count += len(facts)
+        return count
+
+    def run_reasoning_and_synthesis(
+        self,
+        *,
+        owner_focus_guild: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Run full Rust egglog Datalog multi-hop deduction + homoiconic S-expression synthesis
+        + E-Graph cost-optimal extraction across all living organisms (0 tokens, 0 GPU!)."""
+        now = time.time()
+        if not force and (now - self._last_run_ts) < self.cooldown_sec:
+            return {"ok": False, "skipped_reason": "symbolic_reasoning_cooldown"}
+
+        self.bootstrap_from_verification_history()
+        alive_orgs = self.runtime.store.list_organisms(status="alive")
+        if not alive_orgs:
+            return {"ok": False, "skipped_reason": "no_alive_organisms"}
+
+        t0 = time.perf_counter()
+        facts = self.runtime.store.list_symbolic_facts(kind="fact", limit=120)
+        custom_rules = self.runtime.store.list_symbolic_facts(kind="rule", limit=40)
+
+        prog_lines = [EGGLOG_CORE_PRELUDE]
+        for r in custom_rules:
+            if r["expr"].strip().startswith("("):
+                prog_lines.append(r["expr"].strip())
+
+        if owner_focus_guild:
+            prog_lines.append(f'(owner_focus "{_esc_str(owner_focus_guild)}")')
+
+        # Assert persisted Datalog facts (e.g. compiled from LLM verifications)
+        for f in facts:
+            if f["expr"].strip().startswith("("):
+                prog_lines.append(f["expr"].strip())
+
+        # Assert current organism guilds & current pipeline ops
+        for o in alive_orgs:
+            tr = dict(o.traits or {})
+            guild = str(tr.get("feeding_guild") or "omnivore_feeder")
+            pipe = str(tr.get("egglog_pipeline") or default_pipeline_for_organism(o.organism_id, guild))
+            prog_lines.append(f'(org_guild "{_esc_str(o.organism_id)}" "{_esc_str(guild)}")')
+            for op in extract_ops(pipe):
+                prog_lines.append(f'(org_has_op "{_esc_str(o.organism_id)}" "{op}")')
+
+        prog_lines.append("(run 8)")
+        prog_lines.append("(print-function need_upgrade 100)")
+
+        eg = egg_b.EGraph()
+        outputs = eg.parse_and_run_program("\n".join(prog_lines))
+        elapsed_us = round((time.perf_counter() - t0) * 1_000_000.0, 1)
+
+        # Parse derived Datalog (need_upgrade org_id action_code rationale) tuples
+        directives: list[tuple[str, str, str]] = []
+        for item in outputs:
+            if isinstance(item, egg_b.PrintFunctionOutput):
+                txt = str(item)
+                for m in re.finditer(r'\(need_upgrade\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"\)', txt):
+                    directives.append((m.group(1), m.group(2), m.group(3)))
+
+        # Deduplicate directives
+        unique_dirs = list(dict.fromkeys(directives))
+        self.total_deductions += len(unique_dirs)
+
+        org_by_id = {o.organism_id: o for o in alive_orgs}
+        dir_by_org: dict[str, list[tuple[str, str]]] = {}
+        for oid, act, rat in unique_dirs:
+            dir_by_org.setdefault(oid, []).append((act, rat))
+
+        upgrades: list[dict[str, Any]] = []
+        for o in alive_orgs:
+            tr = dict(o.traits or {})
+            guild = str(tr.get("feeding_guild") or "omnivore_feeder")
+            cur_pipe = str(tr.get("egglog_pipeline") or default_pipeline_for_organism(o.organism_id, guild))
+            new_pipe = cur_pipe
+            applied_notes: list[str] = []
+            ops = extract_ops(new_pipe)
+
+            for act, rat in dir_by_org.get(o.organism_id, []):
+                if act == "insert_fetch_and_bullets" and ("FetchBody" not in ops or "ExtractBullets" not in ops):
+                    if "FetchBody" not in ops:
+                        new_pipe = _inject_before_emit(new_pipe, lambda inner: f"(FetchBody {inner})")
+                    if "ExtractBullets" not in ops:
+                        new_pipe = _inject_before_emit(new_pipe, lambda inner: f"(ExtractBullets {inner} 4)")
+                    applied_notes.append(rat)
+                    ops = extract_ops(new_pipe)
+                elif act == "insert_dedup_and_novelty" and ("Dedup" not in ops or "FilterNovel" not in ops):
+                    if "Dedup" not in ops:
+                        new_pipe = _inject_before_emit(new_pipe, lambda inner: f"(Dedup {inner})")
+                    if "FilterNovel" not in ops:
+                        new_pipe = _inject_before_emit(new_pipe, lambda inner: f"(FilterNovel {inner} 60)")
+                    applied_notes.append(rat)
+                    ops = extract_ops(new_pipe)
+                elif act == "insert_cross_correlate" and "CrossCorrelate" not in ops:
+                    new_pipe = _inject_before_emit(new_pipe, lambda inner: f"(CrossCorrelate {inner})")
+                    applied_notes.append(rat)
+                    ops = extract_ops(new_pipe)
+                elif act == "align_owner_score" and "ScoreOwner" not in ops:
+                    new_pipe = _inject_before_emit(new_pipe, lambda inner: f'(ScoreOwner {inner} "{_esc_str(guild)}")')
+                    applied_notes.append(rat)
+                    ops = extract_ops(new_pipe)
+
+            # Always pass through Rust egglog E-Graph equality saturation to simplify & hoist cheap filters!
+            opt = self.optimize_pipeline_egraph(new_pipe)
+            final_pipe = opt["optimized"]
+            changed = (final_pipe != cur_pipe) or (not tr.get("egglog_pipeline"))
+            if changed:
+                tr["egglog_pipeline"] = final_pipe
+                tr["egglog_canonical_id"] = opt["canonical_id"]
+                tr["egglog_cost"] = opt["egraph_cost"]
+                tr["egglog_ops"] = opt["ops"]
+                tr["egglog_updated_at"] = now
+                o.traits = tr
+                self.runtime.store.save_organism(o)
+
+                if applied_notes or opt["changed"]:
+                    note_txt = "；".join(applied_notes) if applied_notes else "E-Graph 等式饱和代数化简（前置低耗过滤算子）"
+                    msg = (
+                        f"🦀 egglog 符号自省升级：「{o.name}」零 Token 合成并化简基因管道 → `{final_pipe}` "
+                        f"(代价 {opt['egraph_cost']} · {note_txt})"
+                    )
+                    self.runtime.store.record_organism_event(
+                        kind="symbolic_evolved",
+                        actor_org_id=o.organism_id,
+                        summary=msg,
+                        details={
+                            "before": cur_pipe,
+                            "after": final_pipe,
+                            "canonical_id": opt["canonical_id"],
+                            "cost": opt["egraph_cost"],
+                            "notes": applied_notes,
+                        },
+                        ts=now,
+                    )
+                    upgrades.append({"organism_id": o.organism_id, "name": o.name, "pipeline": final_pipe, "cost": opt["egraph_cost"], "summary": msg})
+
+        self._last_run_ts = now
+        return {
+            "ok": True,
+            "engine": "egglog (Rust E-Graph + Datalog)",
+            "elapsed_us": elapsed_us,
+            "facts_loaded": len(facts),
+            "directives_deduced": len(unique_dirs),
+            "pipelines_upgraded": len(upgrades),
+            "upgrades": upgrades[:8],
+            "summary": (
+                upgrades[0]["summary"]
+                if upgrades
+                else f"🦀 egglog 符号推理完成（{elapsed_us:.0f}µs · {len(facts)}条事实 · {len(unique_dirs)}条推导），全部生命体管道已达当前最优"
+            ),
+        }
+
+    def execute_pipeline(
+        self,
+        sexpr: str,
+        signal_payload: dict[str, Any],
+        *,
+        topic: str = "env.world.google_news",
+        recent_signals: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a homoiconic egglog S-expression skill pipeline locally at 0 tokens / 0 GPU
+        using real Python atomic primitives (including SSRF-safe body fetching & bullet extraction)."""
+        ast_node = parse_sexpr(sexpr)
+        trace: list[str] = []
+
+        def _eval(node: Any) -> dict[str, Any] | None:
+            if not isinstance(node, list) or not node:
+                return None
+            op = node[0]
+            if op == "Raw":
+                trace.append(f"Raw({node[1] if len(node) > 1 else topic})")
+                return {
+                    "topic": topic,
+                    "title": str(signal_payload.get("title") or ""),
+                    "summary": str(signal_payload.get("summary") or signal_payload.get("body") or ""),
+                    "url": str(signal_payload.get("url") or signal_payload.get("link") or ""),
+                    "body_text": str(signal_payload.get("body") or ""),
+                    "bullets": [],
+                    "related": [],
+                    "relevance": 0.5,
+                    "novelty_pct": int(signal_payload.get("novelty_pct", 80)),
+                }
+
+            ctx = _eval(node[1]) if len(node) > 1 else None
+            if ctx is None:
+                return None
+
+            if op == "Clean":
+                ctx["title"] = re.sub(r"\s+", " ", html_lib.unescape(ctx["title"])).strip()
+                ctx["summary"] = re.sub(r"\s+", " ", html_lib.unescape(ctx["summary"])).strip()
+                trace.append("Clean")
+                return ctx
+
+            if op == "Dedup":
+                fp = hashlib.sha256(f"{ctx['url']}|{ctx['title']}".lower().encode("utf-8")).hexdigest()[:16]
+                if fp in self._seen_dedup:
+                    trace.append("Dedup(dropped)")
+                    return None
+                self._seen_dedup.add(fp)
+                if len(self._seen_dedup) > 2000:
+                    self._seen_dedup = set(list(self._seen_dedup)[-1000:])
+                trace.append("Dedup(pass)")
+                return ctx
+
+            if op == "FilterNovel":
+                thresh = int(node[2]) if len(node) > 2 else 50
+                if ctx["novelty_pct"] < thresh:
+                    trace.append(f"FilterNovel(<{thresh},dropped)")
+                    return None
+                trace.append(f"FilterNovel(>={thresh},pass)")
+                return ctx
+
+            if op == "FetchBody":
+                url = ctx.get("url", "")
+                if url and url.startswith("http") and not ctx.get("body_text"):
+                    try:
+                        raw = self._fetcher(url).decode("utf-8", errors="replace")
+                        cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+                        cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+                        cleaned = re.sub(r"\s+", " ", html_lib.unescape(cleaned)).strip()
+                        ctx["body_text"] = cleaned[:2400]
+                        trace.append(f"FetchBody({len(ctx['body_text'])}ch)")
+                    except Exception as exc:
+                        trace.append(f"FetchBody(fallback:{type(exc).__name__})")
+                else:
+                    trace.append("FetchBody(cached)")
+                return ctx
+
+            if op == "ExtractBullets":
+                n = max(1, min(6, int(node[2]) if len(node) > 2 else 4))
+                source_txt = ctx.get("body_text") or ctx.get("summary") or ctx.get("title")
+                # Deterministic 0-token extractive key-point synthesizer
+                sents = [
+                    s.strip()
+                    for s in re.split(r"[。！？!?.\n]+", source_txt)
+                    if len(s.strip()) >= 14
+                ]
+                seen_s: set[str] = set()
+                bullets: list[str] = []
+                for s in sents:
+                    key = s[:28].lower()
+                    if key in seen_s:
+                        continue
+                    seen_s.add(key)
+                    bullets.append(s[:160])
+                    if len(bullets) >= n:
+                        break
+                if not bullets and ctx["title"]:
+                    bullets = [ctx["title"]]
+                ctx["bullets"] = bullets
+                trace.append(f"ExtractBullets({len(bullets)})")
+                return ctx
+
+            if op == "CrossCorrelate":
+                sigs = recent_signals if recent_signals is not None else self.runtime.store.recent_signals(limit=30)
+                words = {w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}|[\u4e00-\u9fff]{2,}", ctx["title"])}
+                matches: list[str] = []
+                for s in sigs:
+                    p = s.get("payload") if isinstance(s.get("payload"), dict) else {}
+                    t2 = str(p.get("title") or "")
+                    if not t2 or t2 == ctx["title"]:
+                        continue
+                    w2 = {w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}|[\u4e00-\u9fff]{2,}", t2)}
+                    if words and (words & w2):
+                        matches.append(t2[:90])
+                        if len(matches) >= 3:
+                            break
+                ctx["related"] = matches
+                trace.append(f"CrossCorrelate({len(matches)})")
+                return ctx
+
+            if op == "ScoreOwner":
+                guild = str(node[2]) if len(node) > 2 else "omnivore_feeder"
+                ctx["relevance"] = round(min(1.0, ctx["relevance"] + 0.35), 2)
+                ctx["aligned_guild"] = guild
+                trace.append(f"ScoreOwner({guild})")
+                return ctx
+
+            if op == "EmitDigest":
+                sev = str(node[2]) if len(node) > 2 else "info"
+                ctx["severity"] = sev
+                parts = []
+                if ctx["bullets"]:
+                    parts.append("核心要点：\n" + "\n".join(f"• {b}" for b in ctx["bullets"]))
+                elif ctx["summary"]:
+                    parts.append(ctx["summary"])
+                if ctx["related"]:
+                    parts.append("跨事件关联：\n" + "\n".join(f"↳ {r}" for r in ctx["related"]))
+                ctx["digest_body"] = "\n\n".join(parts) or ctx["title"]
+                trace.append(f"EmitDigest({sev})")
+                return ctx
+
+            return ctx
+
+        result = _eval(ast_node)
+        self.total_local_executions += 1
+        return {
+            "ok": True,
+            "dropped": result is None,
+            "trace": trace,
+            "output": result,
+            "tokens_used": 0,
+        }
+
+    def status(self) -> dict[str, Any]:
+        alive_orgs = self.runtime.store.list_organisms(status="alive")
+        facts = self.runtime.store.list_symbolic_facts(kind="fact", limit=60)
+        rules = self.runtime.store.list_symbolic_facts(kind="rule", limit=30)
+        pipelines = []
+        canon_ids: set[str] = set()
+        for o in alive_orgs:
+            tr = o.traits or {}
+            pipe = tr.get("egglog_pipeline")
+            cid = tr.get("egglog_canonical_id")
+            if pipe:
+                if cid:
+                    canon_ids.add(str(cid))
+                pipelines.append(
+                    {
+                        "organism_id": o.organism_id,
+                        "name": o.name,
+                        "pipeline": pipe,
+                        "canonical_id": cid or "",
+                        "cost": tr.get("egglog_cost", 0),
+                        "ops": tr.get("egglog_ops") or sorted(extract_ops(str(pipe))),
+                    }
+                )
+        return {
+            "engine": "egglog 14.0 (Rust E-Graph + Datalog)",
+            "facts_count": len(facts),
+            "custom_rules_count": len(rules),
+            "total_rewrites": self.total_rewrites,
+            "total_deductions": self.total_deductions,
+            "total_local_executions": self.total_local_executions,
+            "total_outputs_enriched": self.total_outputs_enriched,
+            "total_outputs_filtered": self.total_outputs_filtered,
+            "total_llm_rules_taught": self.total_llm_rules_taught,
+            "active_pipelines": len(pipelines),
+            "unique_canonical_pipelines": len(canon_ids),
+            "recent_facts": facts[:8],
+            "pipelines": pipelines[:12],
+        }

@@ -1,0 +1,6 @@
+.env
+.git
+__pycache__
+*.pyc
+state
+sandbox_env
