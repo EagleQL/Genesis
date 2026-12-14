@@ -241,11 +241,55 @@ class AutonomousWorkEngine:
         ts_str = datetime.fromtimestamp(now, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
         file_stamp = datetime.fromtimestamp(now, tz=timezone.utc).astimezone().strftime("%Y%m%d_%H%M")
 
+        # Compute real incremental delta since previous hourly deliverable!
+        prev_raw = self.runtime.store.get_setting("work_engine_prev_snapshot")
+        prev_state: dict[str, Any] = {}
+        if prev_raw:
+            try:
+                parsed_prev = json.loads(prev_raw)
+                if isinstance(parsed_prev, dict):
+                    prev_state = parsed_prev
+            except json.JSONDecodeError:
+                prev_state = {}
+        cur_dirty_map = {
+            p["name"]: int(p.get("dirty_count", 0))
+            for p in (ws.get("projects") or [])
+            if int(p.get("dirty_count", 0)) > 0
+        }
+        cur_dl_names = [it["name"] for it in (dl.get("recent_items") or [])[:25]]
+        prev_dirty_map = prev_state.get("dirty_map") if isinstance(prev_state.get("dirty_map"), dict) else {}
+        prev_dl_set = set(prev_state.get("dl_names") or []) if isinstance(prev_state.get("dl_names"), list) else set()
+
+        delta_lines: list[str] = []
+        if prev_state:
+            newly_dirty = [k for k, v in cur_dirty_map.items() if v > int(prev_dirty_map.get(k, 0))]
+            cleaned_repos = [k for k in prev_dirty_map.keys() if k not in cur_dirty_map]
+            new_dls = [n for n in cur_dl_names if n not in prev_dl_set]
+            if newly_dirty:
+                delta_lines.append(f"- 🔧 新增/扩大未提交改动项目：`{', '.join(newly_dirty[:5])}`")
+            if cleaned_repos:
+                delta_lines.append(f"- ✅ 已清理或提交完成的项目：`{', '.join(cleaned_repos[:5])}`")
+            if new_dls:
+                delta_lines.append(f"- 📥 本小时新落入下载目录（{len(new_dls)} 项）：`{', '.join(new_dls[:5])}`")
+            if not delta_lines:
+                delta_lines.append("- 本小时宿主机工作区与下载目录较上一份报告无新增变更，生态持续平稳监控。")
+        else:
+            delta_lines.append("- 首份基线报告：已记录当前工作区脏文件与下载目录快照，下一小时起将自动输出精准增量对比。")
+
+        # Persist current snapshot for next hour's delta comparison
+        self.runtime.store.set_setting(
+            "work_engine_prev_snapshot",
+            json.dumps({"dirty_map": cur_dirty_map, "dl_names": cur_dl_names[:25], "ts": now}, ensure_ascii=False),
+        )
+
         # Build concrete, evidence-backed Markdown report (zero fluff, real host & web data!)
         sections: list[str] = [
             f"# 🧬 造物 · 自主发现与小时工作产出报告 ({ts_str})",
             "",
             f"> 由「造物」生命体群落通过 Rust `egglog` 自主观测宿主机只读工作区、下载目录与实时信号流发现并协同产出（本次自主发现 **{len(opps)}** 项可为主人效劳的任务）。",
+            "",
+            "## 零、较上一小时的真实增量变化（Incremental Delta）",
+            *delta_lines,
             "",
             "## 一、生物体自主发现的可效劳事项（非硬编码自发提案）",
         ]

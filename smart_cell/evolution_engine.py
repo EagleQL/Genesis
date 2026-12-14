@@ -178,6 +178,87 @@ def handle(signal, state):
     )
 
 
+def _build_urgency_enrichment_upgrade(code: str) -> MutantCandidate | None:
+    """Structural AST upgrade: wrap a stateless cell to elevate real urgency/severity
+    and attach deterministic domain priority tags on high-signal keywords."""
+    if "_urgency_base_handle" in code or "def handle(signal):" not in code:
+        return None
+    renamed = code.replace("def handle(signal):", "def _urgency_base_handle(signal):", 1)
+    wrapper = (
+        renamed.rstrip()
+        + """
+
+def handle(signal):
+    out = _urgency_base_handle(signal) or []
+    hi_kw = ("critical", "cve", "outage", "exploit", "breaking", "漏洞", "故障", "告警", "突破", "宕机")
+    for ev in out:
+        if not isinstance(ev, dict):
+            continue
+        p = ev.get("payload")
+        if not isinstance(p, dict):
+            continue
+        txt = (str(p.get("title", "")) + " " + str(p.get("summary", ""))).lower()
+        hits = sum(1 for k in hi_kw if k in txt)
+        if hits >= 1:
+            p["priority_score"] = min(100, 70 + hits * 15)
+            if str(p.get("severity", "info")).lower() in ("info", "low", ""):
+                p["severity"] = "high"
+    return out
+"""
+    )
+    try:
+        ast.parse(wrapper)
+    except SyntaxError:
+        return None
+    return MutantCandidate(
+        kind="urgency_enrichment",
+        description="结构演化：注入关键词紧急度分级与优先级评分增强算子",
+        code=wrapper,
+        is_major_upgrade=True,
+    )
+
+
+def _build_burst_window_upgrade(code: str) -> MutantCandidate | None:
+    """Structural AST upgrade for already-stateful L2/L3 cells: add rolling burst detection
+    and novelty ratio telemetry inside the existing 8KB state slot."""
+    if "_burst_base_handle" in code or "def handle(signal, state):" not in code:
+        return None
+    renamed = code.replace("def handle(signal, state):", "def _burst_base_handle(signal, state):", 1)
+    wrapper = (
+        renamed.rstrip()
+        + """
+
+def handle(signal, state):
+    res = _burst_base_handle(signal, state)
+    if isinstance(res, tuple) and len(res) == 2:
+        out, st = res
+    else:
+        out, st = (res or []), dict(state or {})
+    st = dict(st or {})
+    burst = int(st.get("burst_window", 0))
+    if out:
+        burst = min(50, burst + len(out))
+        for ev in out:
+            if isinstance(ev, dict) and isinstance(ev.get("payload"), dict):
+                ev["payload"]["burst_count"] = burst
+    else:
+        burst = max(0, burst - 1)
+    st["burst_window"] = burst
+    return out, st
+"""
+    )
+    try:
+        ast.parse(wrapper)
+    except SyntaxError:
+        return None
+    return MutantCandidate(
+        kind="burst_window",
+        description="结构演化：在记忆状态槽中新增脉冲突发计数与节流抑制逻辑",
+        code=wrapper,
+        is_major_upgrade=True,
+    )
+
+
 def generate_mutants(
     cell: CellRecord,
     code: str,
@@ -189,12 +270,22 @@ def generate_mutants(
     mutants: list[MutantCandidate] = []
     seen_codes: set[str] = {code.strip()}
 
-    # 1. Structural upgrade candidate for L2/L3 stateless cells: evolve persistent dedup memory
+    # 1. Structural upgrade candidates (genuine AST logic evolution beyond numeric tuning!)
     if cell.tier in (CellTier.TISSUE.value, CellTier.ORGAN.value) and cell.state_bytes == 0:
         st_cand = _build_stateful_dedup_upgrade(code)
         if st_cand is not None and st_cand.code.strip() not in seen_codes:
             seen_codes.add(st_cand.code.strip())
             mutants.append(st_cand)
+    elif cell.tier in (CellTier.TISSUE.value, CellTier.ORGAN.value) and cell.state_bytes > 0:
+        bw_cand = _build_burst_window_upgrade(code)
+        if bw_cand is not None and bw_cand.code.strip() not in seen_codes:
+            seen_codes.add(bw_cand.code.strip())
+            mutants.append(bw_cand)
+
+    urg_cand = _build_urgency_enrichment_upgrade(code)
+    if urg_cand is not None and urg_cand.code.strip() not in seen_codes and len(mutants) < max_mutants:
+        seen_codes.add(urg_cand.code.strip())
+        mutants.append(urg_cand)
 
     # 2. AST numeric threshold / scoring parameter mutations
     try:

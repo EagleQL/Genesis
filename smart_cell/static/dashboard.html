@@ -6654,6 +6654,14 @@ async function triggerSymbolicReason() {
   } catch (e) { toast(e.message); }
 }
 
+async function triggerSymbolicCrossover() {
+  try {
+    const res = await apiPost("/api/symbolic/crossover", {});
+    toast(res.summary || res.skipped_reason || "跨体基因交叉完成");
+    await fetchState();
+  } catch (e) { toast(e.message); }
+}
+
 async function triggerAtomConverge() {
   try {
     const res = await apiPost("/api/atoms/converge", { force: true });
@@ -6680,7 +6688,10 @@ function renderMacroEcology(organisms, macro, specMeta, biosphere, pyramid, atom
       `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%;">` +
         `<span style="color:#fb923c;font-weight:700;">🦀 egglog 符号推理引擎 (Rust E-Graph + Datalog · 0 Token / 0 GPU)</span>` +
         `<span>沉淀事实 <strong>${sm.facts_count ?? 0}</strong> · 自定义/LLM规则 <strong>${sm.custom_rules_count ?? 0}</strong> · E-Graph 化简 <strong>${sm.total_rewrites ?? 0}</strong> · 0-Token 产出增强 <strong>${sm.total_outputs_enriched ?? 0}</strong> (滤噪 ${sm.total_outputs_filtered ?? 0}) · 活跃管道 <strong>${sm.active_pipelines ?? 0}</strong> (${sm.unique_canonical_pipelines ?? 0} 类规范树)</span>` +
-        `<button style="margin-left:auto;border-color:#fb923c;color:#fb923c;padding:2px 8px;font-size:11px;" onclick="triggerSymbolicReason()">🦀 运行 egglog 推理合成</button>` +
+        `<span style="margin-left:auto;display:flex;gap:5px;flex-wrap:wrap;">` +
+          `<button style="border-color:#fb923c;color:#fb923c;padding:2px 8px;font-size:11px;" onclick="triggerSymbolicReason()">🦀 推理合成</button>` +
+          `<button style="border-color:#f472b6;color:#f472b6;padding:2px 8px;font-size:11px;" onclick="triggerSymbolicCrossover()">🧬 跨体基因交叉</button>` +
+        `</span>` +
       `</div>` +
       (topPipe ? `<div class="muted" style="font-size:11px;margin-top:4px;word-break:break-all;">代表同像基因管道 [${esc(topPipe.name)} · 代价 ${topPipe.cost}]: <code style="color:#fdba74;">${esc(topPipe.pipeline)}</code></div>` : "");
   }
@@ -7036,6 +7047,20 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     if (SSE_STATUS !== "live") connectSSE();
     fetchState();
+  }
+});
+
+// Keyboard shortcuts (1-6 quick view switch, r refresh; ignored when typing in form controls)
+document.addEventListener("keydown", (ev) => {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
+  if (tag === "input" || tag === "textarea" || tag === "select" || (ev.target && ev.target.isContentEditable)) return;
+  const keyMap = { "1": "theater", "2": "ecology", "3": "chronicle", "4": "missions", "5": "inspector", "6": "agency" };
+  if (keyMap[ev.key]) {
+    switchView(keyMap[ev.key]);
+  } else if (ev.key === "r") {
+    fetchState();
+    toast(LANG === "zh" ? "🔄 已手动刷新最新生态状态" : "State refreshed");
   }
 });
 

@@ -19,10 +19,10 @@ from .codex import build_codex_and_chronicle, infer_human_activity_mirror
 from .exocortex import ExocortexMissionEngine, current_ecosystem_season
 from .explorer import OrganismExplorer
 from .foraging import ForagingEngine
+from .hierarchy import build_organisms_hierarchy
 from .speciation import (
     OrganismEcologyEngine,
     SpeciationEngine,
-    build_organisms_hierarchy,
 )
 from .host_observer import HostDownloadsSensor, HostWorkspaceSensor
 from .symbolic_engine import EgglogSymbolicBrain
@@ -596,6 +596,10 @@ class ColonyController:
         self.last_report: dict[str, Any] | None = None
 
         self._lock = threading.RLock()
+        self._state_cache_lock = threading.Lock()
+        self._state_cache: dict[str, Any] | None = None
+        self._state_cache_ts: float = 0.0
+        self._state_cache_ttl_s: float = 1.0
         self._evolve_lock = threading.Lock()
         self._forage_lock = threading.Lock()
         self._explore_lock = threading.Lock()
@@ -901,7 +905,8 @@ class ColonyController:
                         pass
                     try:
                         sym = self.symbolic.run_reasoning_and_synthesis(force=False)
-                        if sym.get("pipelines_upgraded", 0) > 0:
+                        cx = self.symbolic.crossover_organism_pipelines() if (eco_tick % 6 == 0) else {}
+                        if sym.get("pipelines_upgraded", 0) > 0 or cx.get("ok"):
                             self._broadcast_state()
                     except Exception:
                         pass
@@ -967,12 +972,19 @@ class ColonyController:
         with self._sse_lock:
             return bool(self._subscribers)
 
+    def invalidate_state_cache(self) -> None:
+        with self._state_cache_lock:
+            self._state_cache = None
+            self._state_cache_ts = 0.0
+
     def _broadcast_state(self, state: dict[str, Any] | None = None) -> None:
+        self.invalidate_state_cache()
         if not self.has_sse_subscribers():
             return
         self._broadcast("state", state if state is not None else self.get_state())
 
     def _broadcast(self, event_name: str, payload: dict[str, Any]) -> None:
+        self.invalidate_state_cache()
         with self._sse_lock:
             targets = list(self._subscribers)
         if not targets:
@@ -1613,7 +1625,12 @@ class ColonyController:
             "lineage": audit["lineage"],
         }
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, fresh: bool = False) -> dict[str, Any]:
+        now_m = time.monotonic()
+        if not fresh:
+            with self._state_cache_lock:
+                if self._state_cache is not None and (now_m - self._state_cache_ts) < self._state_cache_ttl_s:
+                    return self._state_cache
         if True:
             cells = self.runtime.store.list_cells()
             outputs = self.runtime.store.list_outputs(limit=30)
@@ -1754,7 +1771,7 @@ class ColonyController:
                     "total_offspring": sum(int(o.get("offspring_count", 0)) for o in organisms_tree),
                 },
             }
-            return {
+            payload_state = {
                 "biosphere": biosphere,
                 "codex": codex_data,
                 "human_mirror": human_mirror,
@@ -1827,6 +1844,10 @@ class ColonyController:
                 "lineage": lineage,
                 "energy_ledger": ledger,
             }
+            with self._state_cache_lock:
+                self._state_cache = payload_state
+                self._state_cache_ts = time.monotonic()
+            return payload_state
 
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -2259,6 +2280,18 @@ def create_web_server(
                 )
                 controller._broadcast_state()
                 self._send_json(200, res)
+                return
+
+            if path == "/api/symbolic/crossover":
+                donor = body.get("donor_org_id")
+                recip = body.get("recipient_org_id")
+                res = controller.symbolic.crossover_organism_pipelines(
+                    donor_org_id=str(donor) if donor else None,
+                    recipient_org_id=str(recip) if recip else None,
+                )
+                if res.get("ok"):
+                    controller._broadcast("state", controller.get_state(fresh=True))
+                self._send_json(200 if res.get("ok") else 422, res)
                 return
 
             if path == "/api/symbolic/optimize":

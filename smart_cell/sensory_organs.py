@@ -30,7 +30,7 @@ DOMAIN_MIN_INTERVAL_S: dict[str, float] = {
 }
 DEFAULT_DOMAIN_INTERVAL_S: float = 12.0
 
-from .explorer import is_safe_public_url
+from .explorer import _SafeRedirectHandler, is_safe_public_url
 from .runtime import CellRuntime
 from .sensors import BaseSensor
 from .types import CellStatus, OrganismRecord, Signal
@@ -253,11 +253,12 @@ class AutopoieticSensorySystem(BaseSensor):
         ok, reason = is_safe_public_url(url)
         if not ok:
             raise ValueError(f"blocked_url:{reason}")
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
         req = urllib.request.Request(
             url,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, text/html, */*"},
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with opener.open(req, timeout=self.timeout) as resp:
             return resp.read(512 * 1024)
 
     def _remember_seen(self, dedup_key: str) -> None:

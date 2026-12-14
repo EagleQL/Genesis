@@ -82,6 +82,18 @@ def _extract_search_keywords(text: str) -> str:
     return "artificial intelligence breakthrough"
 
 
+def build_gemini_generate_url(base_url: str, model: str) -> str:
+    """Assemble a canonical Gemini `/v1beta/models/<model>:generateContent` URL without duplicating `/v1beta`."""
+    clean_base = base_url.strip().rstrip("/")
+    for suffix in ("/v1beta", "/v1"):
+        if clean_base.endswith(suffix):
+            clean_base = clean_base[: -len(suffix)].rstrip("/")
+            break
+    clean_model = model.strip().lstrip("/")
+    model_path = clean_model if clean_model.startswith("models/") else f"models/{clean_model}"
+    return f"{clean_base}/v1beta/{model_path}:generateContent"
+
+
 class ExocortexMissionEngine:
     """Human-delegated task marketplace & LLM Exocortex fallback.
     Aligns Darwinian survival directly with usefulness to the human user:
@@ -120,10 +132,7 @@ class ExocortexMissionEngine:
         if quota.get("degraded"):
             return None
 
-        model_path = (
-            brain.model if brain.model.startswith("models/") else f"models/{brain.model}"
-        )
-        url = f"{brain.base_url.rstrip('/')}/v1beta/{model_path}:generateContent"
+        url = build_gemini_generate_url(brain.base_url, brain.model)
         gen_cfg: dict[str, Any] = {
             "temperature": 0.3,
             "maxOutputTokens": 1200,

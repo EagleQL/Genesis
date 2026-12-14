@@ -202,17 +202,101 @@ class EgglogSymbolicBrain:
         self.total_outputs_enriched: int = 0
         self.total_outputs_filtered: int = 0
         self.total_llm_rules_taught: int = 0
+        self.total_crossovers: int = 0
         self._dedup_lock = threading.Lock()
         self._seen_dedup: OrderedDict[str, None] = OrderedDict()
+        self._domain_fail_counts: dict[str, int] = {}
+        self._domain_cooldown_until: dict[str, float] = {}
 
     @staticmethod
     def _default_http_get(url: str) -> bytes:
         ok, reason = is_safe_public_url(url)
         if not ok:
             raise ValueError(f"blocked_url:{reason}")
+        from .explorer import _SafeRedirectHandler
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=4.5) as resp:
+        with opener.open(req, timeout=4.5) as resp:
             return resp.read(192 * 1024)
+
+    def crossover_organism_pipelines(
+        self,
+        donor_org_id: str | None = None,
+        recipient_org_id: str | None = None,
+    ) -> dict[str, Any]:
+        """0-Token Homoiconic S-Expression Gene Crossover:
+        Graft an advantageous operator sub-gene from a higher-merit/richer organism's egglog
+        pipeline into a simpler organism, then run Rust E-Graph equality saturation to optimize."""
+        alive_orgs = self.runtime.store.list_organisms(status="alive")
+        if len(alive_orgs) < 2:
+            return {"ok": False, "skipped_reason": "need_at_least_2_alive_organisms"}
+
+        def _op_score(o: Any) -> tuple[int, float]:
+            tr = o.traits or {}
+            ops = extract_ops(str(tr.get("egglog_pipeline") or ""))
+            return (len(ops), float(tr.get("llm_merit_score", 0.0)))
+
+        donor = (
+            next((o for o in alive_orgs if o.organism_id == donor_org_id), None)
+            if donor_org_id
+            else max(alive_orgs, key=_op_score)
+        )
+        recipient = (
+            next((o for o in alive_orgs if o.organism_id == recipient_org_id), None)
+            if recipient_org_id
+            else min((o for o in alive_orgs if donor and o.organism_id != donor.organism_id), key=_op_score, default=None)
+        )
+        if donor is None or recipient is None or donor.organism_id == recipient.organism_id:
+            return {"ok": False, "skipped_reason": "no_eligible_crossover_pair"}
+
+        d_pipe = str((donor.traits or {}).get("egglog_pipeline") or default_pipeline_for_organism(donor.organism_id))
+        r_tr = dict(recipient.traits or {})
+        r_pipe = str(r_tr.get("egglog_pipeline") or default_pipeline_for_organism(recipient.organism_id))
+        d_ops = extract_ops(d_pipe)
+        r_ops = extract_ops(r_pipe)
+
+        graftable = ("FetchBody", "ExtractBullets", "CrossCorrelate", "FilterNovel", "ScoreOwner")
+        new_op = next((op for op in graftable if op in d_ops and op not in r_ops), None)
+        if new_op is None:
+            return {"ok": False, "skipped_reason": "recipient_already_has_donor_genes"}
+
+        if new_op == "FetchBody":
+            hybrid = _inject_before_emit(r_pipe, lambda inner: f"(FetchBody {inner})")
+        elif new_op == "ExtractBullets":
+            hybrid = _inject_before_emit(r_pipe, lambda inner: f"(ExtractBullets {inner} 4)")
+        elif new_op == "CrossCorrelate":
+            hybrid = _inject_before_emit(r_pipe, lambda inner: f"(CrossCorrelate {inner})")
+        elif new_op == "FilterNovel":
+            hybrid = _inject_before_emit(r_pipe, lambda inner: f"(FilterNovel {inner} 60)")
+        else:
+            guild = str(r_tr.get("feeding_guild") or "omnivore_feeder")
+            hybrid = _inject_before_emit(r_pipe, lambda inner: f'(ScoreOwner {inner} "{_esc_str(guild)}")')
+
+        opt = self.optimize_pipeline_egraph(hybrid)
+        final_pipe = opt["optimized"]
+        now = time.time()
+        r_tr["egglog_pipeline"] = final_pipe
+        r_tr["egglog_canonical_id"] = opt["canonical_id"]
+        r_tr["egglog_cost"] = opt["egraph_cost"]
+        r_tr["egglog_ops"] = opt["ops"]
+        r_tr["egglog_updated_at"] = now
+        recipient.traits = r_tr
+        self.runtime.store.save_organism(recipient)
+        self.total_crossovers += 1
+
+        msg = (
+            f"🦀 egglog 跨体基因交叉：将「{donor.name}」的 `{new_op}` 算子嫁接至「{recipient.name}」"
+            f"并经 E-Graph 化简为 `{final_pipe}` (代价 {opt['egraph_cost']})"
+        )
+        self.runtime.store.record_organism_event(
+            kind="symbolic_evolved",
+            actor_org_id=recipient.organism_id,
+            target_org_id=donor.organism_id,
+            summary=msg,
+            details={"op_grafted": new_op, "pipeline": final_pipe, "cost": opt["egraph_cost"]},
+            ts=now,
+        )
+        return {"ok": True, "op_grafted": new_op, "recipient_id": recipient.organism_id, "donor_id": donor.organism_id, "pipeline": final_pipe, "summary": msg}
 
     def _recover_trace_context(self, trace_id: str) -> dict[str, Any]:
         """Recover original URL/summary from the root env.* signal of the same trace_id
@@ -729,14 +813,28 @@ class EgglogSymbolicBrain:
             if op == "FetchBody":
                 url = ctx.get("url", "")
                 if url and url.startswith("http") and not ctx.get("body_text"):
+                    import urllib.parse as _up
+                    host = (_up.urlparse(url).hostname or "").lower()
+                    now_f = time.monotonic()
+                    if host and self._domain_cooldown_until.get(host, 0.0) > now_f:
+                        trace.append(f"FetchBody(domain_backoff:{host})")
+                        return ctx
                     try:
                         raw = self._fetcher(url).decode("utf-8", errors="replace")
                         cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
                         cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
                         cleaned = re.sub(r"\s+", " ", html_lib.unescape(cleaned)).strip()
                         ctx["body_text"] = cleaned[:2400]
+                        if host:
+                            self._domain_fail_counts.pop(host, None)
+                            self._domain_cooldown_until.pop(host, None)
                         trace.append(f"FetchBody({len(ctx['body_text'])}ch)")
                     except Exception as exc:
+                        if host:
+                            fails = self._domain_fail_counts.get(host, 0) + 1
+                            self._domain_fail_counts[host] = fails
+                            if fails >= 3:
+                                self._domain_cooldown_until[host] = now_f + min(900.0, 60.0 * (2 ** min(4, fails - 3)))
                         trace.append(f"FetchBody(fallback:{type(exc).__name__})")
                 else:
                     trace.append("FetchBody(cached)")
@@ -851,6 +949,8 @@ class EgglogSymbolicBrain:
             "total_outputs_enriched": self.total_outputs_enriched,
             "total_outputs_filtered": self.total_outputs_filtered,
             "total_llm_rules_taught": self.total_llm_rules_taught,
+            "total_crossovers": self.total_crossovers,
+            "domain_backoffs": len(self._domain_cooldown_until),
             "active_pipelines": len(pipelines),
             "unique_canonical_pipelines": len(canon_ids),
             "recent_facts": facts[:8],

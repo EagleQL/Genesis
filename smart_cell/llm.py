@@ -265,7 +265,12 @@ class GeminiBrain(BaseBrain):
     ) -> None:
         self.api_key = api_key
         self.model = model
-        self.base_url = base_url.rstrip("/")
+        clean_base = base_url.strip().rstrip("/")
+        for sfx in ("/v1beta", "/v1"):
+            if clean_base.endswith(sfx):
+                clean_base = clean_base[: -len(sfx)].rstrip("/")
+                break
+        self.base_url = clean_base
         self.timeout_s = timeout_s
         raw_tb = (
             thinking_budget

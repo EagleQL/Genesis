@@ -93,6 +93,17 @@ class WorkEngineAndHostObserverTests(unittest.TestCase):
                 self.assertIn("demo-project", txt)
                 self.assertIn("agent_research_2026.pdf", txt)
                 self.assertNotIn("super_secret_123", txt)
+                self.assertIn("首份基线报告", txt)
+
+                # Second forced run after a brand-new download lands -> Incremental Delta detects it!
+                (dl / "fresh_breakthrough_paper.pdf").write_bytes(b"%PDF-1.4")
+                res_delta = engine.produce_hourly_deliverable(
+                    allow_llm_polish=False, push_webhook=False, write_host_file=True, force=True
+                )
+                self.assertTrue(res_delta["ok"])
+                txt2 = latest.read_text(encoding="utf-8")
+                self.assertIn("fresh_breakthrough_paper.pdf", txt2)
+                self.assertIn("本小时新落入下载目录", txt2)
 
                 # Hourly cadence prevents spam on immediate non-forced repeat
                 res2 = engine.produce_hourly_deliverable(allow_llm_polish=False, push_webhook=False, force=False)

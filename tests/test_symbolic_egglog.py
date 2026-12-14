@@ -155,6 +155,49 @@ class SymbolicEgglogBrainTests(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_cross_organism_gene_crossover_and_domain_failure_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            try:
+                from smart_cell.speciation import SpeciationEngine
+                code = "def handle(s):\n    return [{'topic': 'cell.x', 'payload': {}}]\n"
+                smoke = [{"signal": Signal("env.x", "t", {}).to_dict(), "expect_topics": ["cell.x"]}]
+                _, c1 = rt.mount_differentiated_cell("c1", "c1", ["env.x"], ["cell.x"], code, smoke, "t", tier="cell", organism_id="org_prime")
+                spec = SpeciationEngine(rt, enabled=True, cooldown_sec=0.0)
+                sp2 = spec.speciate(founder_cell_id=c1.cell_id, force=True)
+                org2_id = sp2["organism"]["organism_id"]
+
+                # Give Prime a rich pipeline and Org2 a primitive one
+                prime = rt.store.get_organism("org_prime")
+                prime.traits = {**(prime.traits or {}), "egglog_pipeline": '(EmitDigest (ExtractBullets (FetchBody (Dedup (Clean (Raw "env.all")))) 4) "info")'}
+                rt.store.save_organism(prime)
+                org2 = rt.store.get_organism(org2_id)
+                org2.traits = {**(org2.traits or {}), "egglog_pipeline": '(EmitDigest (Dedup (Raw "env.world")) "info")'}
+                rt.store.save_organism(org2)
+
+                fetch_calls = {"n": 0}
+                def _failing_fetch(url: str) -> bytes:
+                    fetch_calls["n"] += 1
+                    raise TimeoutError("paywalled host timeout")
+
+                brain = EgglogSymbolicBrain(rt, fetcher=_failing_fetch)
+                cx = brain.crossover_organism_pipelines(donor_org_id="org_prime", recipient_org_id=org2_id)
+                self.assertTrue(cx["ok"], str(cx))
+                self.assertEqual(cx["op_grafted"], "FetchBody")
+                self.assertIn("FetchBody", cx["pipeline"])
+                self.assertEqual(brain.total_crossovers, 1)
+
+                # After 3 consecutive failures on the same host, 4th FetchBody skips via domain_backoff without calling network!
+                for i in range(4):
+                    res = brain.execute_pipeline(
+                        '(EmitDigest (FetchBody (Raw "env.world")) "info")',
+                        {"title": f"art {i}", "url": "https://flaky.example.com/p/" + str(i)},
+                    )
+                self.assertEqual(fetch_calls["n"], 3)
+                self.assertTrue(any("domain_backoff:flaky.example.com" in t for t in res["trace"]))
+            finally:
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()
