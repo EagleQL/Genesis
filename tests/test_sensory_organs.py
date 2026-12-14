@@ -21,7 +21,16 @@ class TestAutopoieticSensoryOrgans(unittest.TestCase):
         )
         cg_json = json.dumps({"bitcoin": {"usd": 98500.0, "usd_24h_change": 3.4}}).encode("utf-8")
 
+        hn_json = json.dumps({
+            "hits": [
+                {"objectID": "901", "title": "Self-Evolved Sensory Organ HN 1", "points": 120, "author": "alice", "url": "https://ex.org/hn1"},
+                {"objectID": "902", "title": "Self-Evolved Sensory Organ HN 2", "points": 95, "author": "bob", "url": "https://ex.org/hn2"},
+            ]
+        }).encode("utf-8")
+
         def fake_fetch(url: str) -> bytes:
+            if "hn.algolia.com" in url:
+                return hn_json
             if "news.google.com" in url:
                 return gnews_xml
             if "coingecko" in url:
@@ -91,6 +100,69 @@ class TestAutopoieticSensoryOrgans(unittest.TestCase):
             self.assertEqual(atrophied, 1)
             self.assertEqual(sys.status()["perceived_modalities"], 0)
             rt.close()
+
+    def test_wiki_relevance_filter_and_domain_throttle_fallback(self) -> None:
+        wiki_payload = json.dumps({
+            "query": {
+                "recentchanges": [
+                    # Irrelevant low-value trivia edit (even massive +37KB election table!) -> MUST be filtered out
+                    {"rcid": 101, "title": "1902 United States House of Representatives elections", "user": "EditorA", "comment": "added AI-assisted vote table", "oldlen": 1000, "newlen": 39000},
+                    # High-signal AI/science edit -> MUST pass!
+                    {"rcid": 102, "title": "Autonomous AI agent architecture", "user": "EditorB", "comment": "expanded neural model benchmarks", "oldlen": 1000, "newlen": 2200},
+                ]
+            }
+        }).encode("utf-8")
+        hn_payload = json.dumps({
+            "hits": [{"objectID": "777", "title": "Rust E-Graph Engine Release", "points": 210, "author": "dev", "url": "https://ex.org/egraph"}]
+        }).encode("utf-8")
+
+        def fake_fetch(url: str) -> bytes:
+            if "wikipedia.org" in url:
+                return wiki_payload
+            if "hn.algolia.com" in url:
+                return hn_payload
+            raise RuntimeError(f"unexpected:{url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(Path(tmp) / "state")
+            try:
+                sys = AutopoieticSensorySystem(rt, enabled=True, fetcher=fake_fetch)
+                # 1) Wiki relevance filter drops irrelevant 1980 election, keeps AI agent article
+                rows = sys._harvest_source(
+                    {"organ_id": "o1"},
+                    {"kind": "wiki_json", "target": "https://en.wikipedia.org/w/api.php?list=recentchanges"},
+                    "env.world.knowledge",
+                    max_items=5,
+                )
+                self.assertEqual(len(rows), 1)
+                self.assertIn("Autonomous AI agent", rows[0][1]["title"])
+
+                # 2) Domain-throttle fallback: pre-throttle news.google.com, organ with both Google + HN falls through to HN!
+                ev = sys.evolve_sensory_organ(organism_id="org_prime", modality="optic_news_eye", force=True)
+                self.assertTrue(ev["ok"])
+                organ = ev["organ"]
+                organ["discovered_sources"] = [
+                    {"name": "GNews", "kind": "rss", "target": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY", "yield": 0, "errors": 0},
+                    {"name": "HN", "kind": "hn_json", "target": "https://hn.algolia.com/api/v1/search_by_date?tags=story", "yield": 0, "errors": 0},
+                ]
+                rt.store.save_sensory_organ(organ)
+                self.assertTrue(sys._check_domain_throttle("https://news.google.com/rss/x"))
+                # Now news.google.com is throttled; poll() MUST seamlessly fall through to hn.algolia.com!
+                sigs = sys.poll()
+                self.assertEqual(len(sigs), 1)
+                self.assertIn("Rust E-Graph", sigs[0].payload["title"])
+
+                # 3) Calm CoinGecko (<3.0% 24h) is silenced; volatile (>=3.0%) emits!
+                cg_payload = json.dumps({
+                    "near": {"usd": 2.48, "usd_24h_change": -0.78},
+                    "bittensor": {"usd": 152.0, "usd_24h_change": +4.85},
+                }).encode("utf-8")
+                sys._fetcher = lambda _u: cg_payload
+                cg_rows = sys._harvest_source({"organ_id": "o2"}, {"kind": "coingecko", "target": "https://api.coingecko.com/x"}, "env.world.market", max_items=5)
+                self.assertEqual(len(cg_rows), 1)
+                self.assertIn("BITTENSOR", cg_rows[0][1]["title"])
+            finally:
+                rt.close()
 
 
 if __name__ == "__main__":

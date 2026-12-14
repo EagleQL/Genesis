@@ -291,6 +291,12 @@ class ExclusiveAtomsVerificationTests(unittest.TestCase):
                 summary = reg.summary()
                 self.assertEqual(summary["unique_active_atoms"], 1)
                 self.assertGreaterEqual(summary["converged_atom_count"], 1)
+
+                # Round 3 check: stale active atoms from dead cells get retired cleanly without hiding converged_atom_count!
+                rt.store.save_functional_atom({"atom_id": "atom_c_stale_dead_1", "tier": "cell", "status": "active"})
+                reg.sync_all_atoms()
+                self.assertEqual(rt.store.get_functional_atom("atom_c_stale_dead_1")["status"], "retired")
+                self.assertGreaterEqual(reg.summary()["converged_atom_count"], 1)
             finally:
                 rt.close()
 

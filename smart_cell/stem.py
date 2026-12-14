@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import fnmatch
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 from .evolution_engine import PureCodeTurboEngine
@@ -62,6 +63,8 @@ class StemCell:
         self.turbo = PureCodeTurboEngine(cpu_budget_pct=pct)
         self.pure_code_turbo = bool(pure_code_turbo)
         self.tick_count = 0
+        self._last_basal_gc_ts: float = 0.0
+        self.basal_gc_min_interval_s: float = 0.0
 
     def is_pure_code_mode(self) -> bool:
         quota = self.quota_status()
@@ -271,8 +274,13 @@ class StemCell:
         if self.tick_count % 25 == 0:
             self.runtime.cleanup_storage()
 
-        # 1. Metabolic basal decay, niche cap competition & automatic apoptosis first
-        dead = self.runtime.metabolic_gc()
+        # 1. Wall-clock decoupled basal metabolism: fast parallel polling must NOT multiply basal starvation!
+        now_m = time.monotonic()
+        if force or self.basal_gc_min_interval_s <= 0.0 or self._last_basal_gc_ts == 0.0 or (now_m - self._last_basal_gc_ts) >= self.basal_gc_min_interval_s:
+            dead = self.runtime.metabolic_gc()
+            self._last_basal_gc_ts = now_m
+        else:
+            dead = []
         apoptosed = [f"{cell.cell_id} ({reason})" for cell, reason in dead]
 
         quota = self.quota_status()

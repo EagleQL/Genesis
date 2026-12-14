@@ -1391,6 +1391,8 @@ class StateStore:
             removed["atrophied_organs"] = _prune_cutoff("sensory_organs", "updated_at", max_atrophied_organs, "status = 'atrophied'")
             removed["dead_cells"] = _prune_cutoff("cells", "updated_at", max_dead_cells, "status != 'alive'")
             removed["verification_runs"] = _prune_cutoff("verification_runs", "ts", max_verifications)
+            # Only prune stale 'retired' atoms; preserve historical 'converged' merge records!
+            removed["retired_atoms"] = _prune_cutoff("functional_atoms", "updated_at", 120, "status = 'retired'")
             self.conn.commit()
             if vacuum:
                 try:
@@ -1524,6 +1526,37 @@ class StateStore:
                     (limit,),
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def retire_unused_atoms(self, active_atom_ids: set[str]) -> int:
+        """Mark previously active atoms with zero remaining alive cells as 'retired'."""
+        now = time.time()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT atom_id FROM functional_atoms WHERE status = 'active'"
+            ).fetchall()
+            stale = [str(r["atom_id"]) for r in rows if str(r["atom_id"]) not in active_atom_ids]
+            for aid in stale:
+                self.conn.execute(
+                    "UPDATE functional_atoms SET status = 'retired', member_count = 0, updated_at = ? WHERE atom_id = ?",
+                    (now, aid),
+                )
+            if stale:
+                self.conn.commit()
+            return len(stale)
+
+    def functional_atoms_stats(self) -> dict[str, int]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS c, COALESCE(SUM(convergence_count), 0) AS m FROM functional_atoms GROUP BY status"
+            ).fetchall()
+        by_st = {str(r["status"]): int(r["c"]) for r in rows}
+        tot_merges = sum(int(r["m"]) for r in rows)
+        return {
+            "active": by_st.get("active", 0),
+            "converged": by_st.get("converged", 0),
+            "retired": by_st.get("retired", 0),
+            "total_merges": tot_merges,
+        }
 
     # --- Low-Frequency LLM Verification Runs ---
     def record_verification_run(self, run: dict[str, Any]) -> None:

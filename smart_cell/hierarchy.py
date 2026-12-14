@@ -245,6 +245,17 @@ def build_organisms_hierarchy(
             2,
         ) if org.status == "alive" and alive else 0.0
 
+        # Keep serialized traits lean (bound long evolution history lists in API payload)
+        lean_traits = dict(org.traits or {})
+        if isinstance(lean_traits.get("history"), list) and len(lean_traits["history"]) > 10:
+            lean_traits["history"] = lean_traits["history"][-10:]
+        is_alive = org.status == "alive"
+        diet_prof = diet_profile_for_organism(org, age_years=age_yrs)
+        alive_total_others = (
+            max(0, sum(1 for o2 in organisms if o2.status == "alive" and o2.organism_id != org.organism_id))
+            if is_alive
+            else 0
+        )
         results.append(
             {
                 "organism_id": org.organism_id,
@@ -262,29 +273,31 @@ def build_organisms_hierarchy(
                 "offspring_count": int(org.offspring_count),
                 "population_size": (
                     int((org.traits or {}).get("population_size") or default_population_bounds_for_level(int(morph.get("level", 0)))[0])
-                    if org.status == "alive"
+                    if is_alive
                     else 0
                 ),
-                "traits": dict(org.traits or {}),
-                "footprint": compute_organism_resource_footprint(org, org_cells),
-                "stability": compute_genomic_stability(org, age_years=age_yrs),
+                "traits": lean_traits,
+                "footprint": compute_organism_resource_footprint(org, org_cells) if is_alive else None,
+                "stability": compute_genomic_stability(org, age_years=age_yrs) if is_alive else None,
                 "evolution_cadence": evolution_cadence_for_level(int(morph.get("level", 0))),
                 "feeding_guild": feeding_guild_for_organism(org),
-                "diet": (diet_prof := diet_profile_for_organism(org, age_years=age_yrs)),
-                "hunger": compute_dual_hunger(
-                    org=org,
-                    org_cells=org_cells,
-                    diet=diet_prof,
-                    quota_status=quota_status,
-                    fresh_signal_count=fresh_signal_count,
-                    alive_prey_count=max(
-                        0, sum(1 for o2 in organisms if o2.status == "alive" and o2.organism_id != org.organism_id)
-                    ),
+                "diet": diet_prof,
+                "hunger": (
+                    compute_dual_hunger(
+                        org=org,
+                        org_cells=org_cells,
+                        diet=diet_prof,
+                        quota_status=quota_status,
+                        fresh_signal_count=fresh_signal_count,
+                        alive_prey_count=alive_total_others,
+                    )
+                    if is_alive
+                    else None
                 ),
                 "extinct_reason": org.extinct_reason,
                 "extinct_at": org.extinct_at,
                 "fitness": fitness,
-                "relations": rel_list,
+                "relations": rel_list if is_alive else [],
                 "created_at": org.created_at,
                 "age_years": round(age_yrs, 2),
                 "morphology": morph,
@@ -299,10 +312,10 @@ def build_organisms_hierarchy(
                     "cells": len(l1_alive),
                     "avg_energy": avg_e,
                 },
-                "organs": organs_tree,
-                "standalone_tissues": standalone_tissues,
-                "free_cells": free_cells,
-                "seed_effectors": [_serialize_unit(s) for s in seeds],
+                "organs": organs_tree if is_alive else [],
+                "standalone_tissues": standalone_tissues if is_alive else [],
+                "free_cells": free_cells if is_alive else [],
+                "seed_effectors": [_serialize_unit(s) for s in seeds] if is_alive else [],
             }
         )
     return results

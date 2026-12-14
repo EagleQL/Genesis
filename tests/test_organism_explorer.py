@@ -268,6 +268,15 @@ class TestOrganismExplorer(unittest.TestCase):
             self.assertEqual(res.signals_emitted, 1)
             sigs = rt.store.recent_signals(limit=5, topic="env.internet.discovery")
             self.assertEqual(sigs[0]["payload"]["provider"], "google_news")
+
+            # Round 4 check: internal env.organism.digested_intel MUST NOT leak into curiosity queries!
+            from smart_cell.types import Signal
+            rt.store.record_signal(
+                Signal("env.organism.digested_intel", "ecology", {"title": "organism digested extinct prey"}), []
+            )
+            q = ex.derive_curiosity_query()
+            self.assertNotIn("organism", q.lower())
+            self.assertNotIn("digested", q.lower())
             rt.close()
 
 

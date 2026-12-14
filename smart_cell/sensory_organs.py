@@ -50,10 +50,10 @@ SENSORY_MODALITIES: dict[str, dict[str, Any]] = {
         "preferred_clades": ("prime_generalist", "frontier_nomad", "ai_scholar"),
         "desc_zh": "感知公网实时新闻与科技头条流（Google News / 科技媒体 RSS 自主发现）",
         "seed_probes": [
+            ("Hacker News 高热科技流", "hn_json", "https://hn.algolia.com/api/v1/search_by_date?tags=story&numericFilters=points%3E20&hitsPerPage=8"),
             ("Google News 中文科技", "rss", "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=zh-CN&gl=CN&ceid=CN:zh-Hans"),
             ("Google News 国际前沿", "rss", "https://news.google.com/rss/headlines/section/topic/WORLD?hl=zh-CN&gl=CN&ceid=CN:zh-Hans"),
             ("Google News 科学频道", "rss", "https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=zh-CN&gl=CN&ceid=CN:zh-Hans"),
-            ("Hacker News 实时流", "hn_json", "https://hn.algolia.com/api/v1/search_by_date?tags=story&hitsPerPage=8"),
         ],
     },
     "semantic_search_antenna": {
@@ -62,8 +62,9 @@ SENSORY_MODALITIES: dict[str, dict[str, Any]] = {
         "name_zh": "📡 语义检索触须",
         "name_en": "Semantic Search Antenna",
         "preferred_clades": ("ai_scholar", "frontier_nomad", "neural_weaver"),
-        "desc_zh": "根据自身好奇心主动调用 Google Suggest 联想扩展并检索公网新闻与网页",
+        "desc_zh": "根据自身好奇心主动调用 Google Suggest / HN / OpenAlex 检索公网前沿资讯",
         "seed_probes": [
+            ("HN AI/Agent 前沿语义检索", "hn_json", "https://hn.algolia.com/api/v1/search_by_date?query=AI+LLM+agent&tags=story&numericFilters=points%3E15&hitsPerPage=8"),
             ("Google Suggest + News 动态检索", "google_search", "AI agent autonomous"),
             ("中文大模型动态检索", "google_search", "人工智能 大模型 突破"),
             ("数字生命演化动态检索", "google_search", "artificial life digital evolution"),
@@ -90,7 +91,8 @@ SENSORY_MODALITIES: dict[str, dict[str, Any]] = {
         "preferred_clades": ("code_symbiote", "cyber_sentinel", "prime_generalist"),
         "desc_zh": "感知全球开源仓库提交、PR、发版与技术极客社区脉动",
         "seed_probes": [
-            ("GitHub 全球公开事件流", "github_events", "https://api.github.com/events?per_page=10"),
+            ("GitHub 高星前沿开源动态", "github_search", "https://api.github.com/search/repositories?q=stars:%3E200+topic:ai&sort=updated&order=desc&per_page=8"),
+            ("GitHub 全球公开事件流", "github_events", "https://api.github.com/events?per_page=15"),
             ("Lobsters 极客技术流", "rss", "https://lobste.rs/rss"),
             ("GitHub 状态遥测", "http_json", "https://www.githubstatus.com/api/v2/status.json"),
         ],
@@ -682,11 +684,17 @@ class AutopoieticSensorySystem(BaseSensor):
                     out.append((f"atom:{aid}", {"title": f"[ArXiv] {title}"[:185], "summary": summ[:320], "url": aid, "severity": "info"}))
         elif kind == "hn_json":
             raw = self._fetcher(target)
-            for h in (json.loads(raw.decode("utf-8", errors="replace")).get("hits") or [])[:max_items]:
+            for h in (json.loads(raw.decode("utf-8", errors="replace")).get("hits") or []):
+                if len(out) >= max_items:
+                    break
                 oid = str(h.get("objectID") or "")
                 title = str(h.get("title") or "").strip()
+                pts = int(h.get("points") or 0)
+                # Filter out unvoted zero-traction 1-2 point spam submissions
+                if pts < 15:
+                    continue
                 if oid and title:
-                    out.append((f"hn:{oid}", {"title": f"[HN] {title}"[:185], "summary": f"热度 {h.get('points') or 0} · 作者 {h.get('author','?')}", "url": h.get("url") or f"https://news.ycombinator.com/item?id={oid}", "severity": "info"}))
+                    out.append((f"hn:{oid}", {"title": f"[HN] {title}"[:185], "summary": f"热度 {pts} · 作者 {h.get('author','?')}", "url": h.get("url") or f"https://news.ycombinator.com/item?id={oid}", "severity": "info"}))
         elif kind == "google_search":
             q = target
             is_zh = any("\u4e00" <= ch <= "\u9fff" for ch in q)
@@ -704,39 +712,124 @@ class AutopoieticSensorySystem(BaseSensor):
             raw = self._fetcher(target)
             rc = (json.loads(raw.decode("utf-8", errors="replace")).get("query") or {}).get("recentchanges") or []
             lang = "zh" if "zh.wikipedia" in target else "en"
-            for it in rc[:max_items]:
+            for it in rc:
+                if len(out) >= max_items:
+                    break
                 rcid = str(it.get("rcid") or it.get("revid") or "")
                 title = str(it.get("title") or "").strip()
+                user = str(it.get("user") or "")
+                comment = str(it.get("comment") or "").strip()
+                delta = int(it.get("newlen") or 0) - int(it.get("oldlen") or 0)
+                low_c = comment.lower()
+                # Filter out bot maintenance, tiny <200B tweaks, reverts, and low-relevance trivia
+                if (
+                    "bot" in user.lower()
+                    or abs(delta) < 200
+                    or any(k in low_c for k in ("reverted", "undraft", "onesource", "wp:", "typo", "/* */"))
+                ):
+                    continue
+                rel_blob = f"{title} {comment}".lower()
+                _TECH_SCI_HINTS = (
+                    "ai", "llm", "model", "neural", "algorithm", "software", "computer", "quantum",
+                    "chip", "gpu", "cpu", "linux", "python", "rust", "robot", "biotech", "genome",
+                    "physics", "math", "crypto", "finance", "economy", "science", "space", "energy",
+                    "security", "network", "database", "compiler", "cloud", "open source", "agent",
+                    "人工", "智能", "模型", "算法", "芯片", "量子", "软件", "计算", "开源", "生物",
+                    "物理", "数学", "科学", "金融", "经济", "安全", "架构", "系统", "网络", "航天",
+                )
+                _NOISE_HINTS = (
+                    "election", "representatives", "parliament", "football", "basketball",
+                    "baseball", "soccer", "municipality", "cemetery", "discography", "album",
+                )
+                is_relevant = any(h in rel_blob for h in _TECH_SCI_HINTS) and not any(
+                    nh in rel_blob for nh in _NOISE_HINTS
+                )
+                if not is_relevant:
+                    continue
                 if rcid and title:
-                    delta = int(it.get("newlen") or 0) - int(it.get("oldlen") or 0)
-                    out.append((f"wiki:{lang}:{rcid}", {"title": f"[Wiki-{lang.upper()}] {title}"[:185], "summary": f"{it.get('user','?')} ({delta:+d}B): {str(it.get('comment') or '')[:160]}", "severity": "info"}))
+                    out.append((f"wiki:{lang}:{rcid}", {"title": f"[Wiki-{lang.upper()}] {title}"[:185], "summary": f"科技/科学词条实质扩充 ({delta:+d}B) · {comment[:140] or '正文内容更新'}", "severity": "info"}))
+        elif kind == "github_search":
+            raw = self._fetcher(target)
+            items = (json.loads(raw.decode("utf-8", errors="replace")).get("items") or [])[:max_items]
+            for it in items:
+                full_name = str(it.get("full_name") or "").strip()
+                desc = str(it.get("description") or "").strip()
+                stars = int(it.get("stargazers_count") or 0)
+                lang = str(it.get("language") or "Multi")
+                if full_name and desc and stars >= 50:
+                    pushed = str(it.get("pushed_at") or "")[:13]
+                    out.append((
+                        f"ghs:{full_name}:{pushed}",
+                        {
+                            "title": f"[GitHub 高星·{lang}] {full_name} (★{stars})"[:185],
+                            "summary": desc[:280],
+                            "url": str(it.get("html_url") or f"https://github.com/{full_name}"),
+                            "severity": "info",
+                        },
+                    ))
         elif kind == "github_events":
             raw = self._fetcher(target)
             arr = json.loads(raw.decode("utf-8", errors="replace"))
             if isinstance(arr, list):
-                for ev in arr[:max_items]:
+                for ev in arr:
+                    if len(out) >= max_items:
+                        break
                     eid = str(ev.get("id") or "")
                     repo = str((ev.get("repo") or {}).get("name") or "")
                     etype = str(ev.get("type") or "Event").replace("Event", "")
+                    actor = str((ev.get("actor") or {}).get("login") or "")
+                    # Filter bot spam and low-information Delete/Create/Watch/Fork events
+                    if "[bot]" in actor.lower() or actor.lower().endswith("bot") or etype in ("Delete", "Create", "Watch", "Fork", "Member", "Gollum"):
+                        continue
+                    pay = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                    detail = ""
+                    if etype == "Release":
+                        rel = pay.get("release") or {}
+                        detail = str(rel.get("name") or rel.get("tag_name") or "")[:140]
+                    elif etype == "PullRequest":
+                        detail = str((pay.get("pull_request") or {}).get("title") or "")[:140]
+                    elif etype == "Issues":
+                        detail = str((pay.get("issue") or {}).get("title") or "")[:140]
+                    elif etype == "Push":
+                        commits = pay.get("commits") or []
+                        if commits and isinstance(commits[0], dict):
+                            detail = str(commits[0].get("message") or "").splitlines()[0][:140]
+                    if not detail:
+                        continue
                     if eid and repo:
-                        out.append((f"gh:{eid}", {"title": f"[GitHub {etype}] {repo}"[:185], "summary": f"{(ev.get('actor') or {}).get('login','')} -> {repo}", "url": f"https://github.com/{repo}", "severity": "info"}))
+                        out.append((f"gh:{eid}", {"title": f"[GitHub {etype}] {repo}"[:185], "summary": f"{actor}: {detail}", "url": f"https://github.com/{repo}", "severity": "info"}))
         elif kind == "coingecko":
             raw = self._fetcher(target)
             data = json.loads(raw.decode("utf-8", errors="replace"))
-            bucket = int(time.time() // 60)
+            # Only emit genuine market volatility events (>=3.0% 24h) — silence routine calm price ticks!
+            bucket_vol = int(time.time() // 600)
             for coin, info in list(data.items())[:max_items]:
                 price = (info or {}).get("usd")
                 chg = round(float((info or {}).get("usd_24h_change") or 0.0), 2)
-                if price is not None:
-                    out.append((f"cg:{coin}:{bucket}", {"title": f"[行情电感] {coin.upper()} ${float(price):,.2f} ({chg:+.2f}%)", "summary": f"24h 波动 {chg:+.2f}%", "price_usd": float(price), "change_24h_pct": chg, "severity": "medium" if abs(chg) >= 3.0 else "info"}))
+                if price is not None and abs(chg) >= 3.0:
+                    out.append((
+                        f"cg:{coin}:{bucket_vol}",
+                        {
+                            "title": f"[行情异动] {coin.upper()} ${float(price):,.2f} ({chg:+.2f}%)",
+                            "summary": f"显著波动 · 24h 涨跌幅 {chg:+.2f}% · 现价 ${float(price):,.2f}",
+                            "price_usd": float(price),
+                            "change_24h_pct": chg,
+                            "severity": "high" if abs(chg) >= 6.0 else "medium",
+                        },
+                    ))
         elif kind == "usgs":
             raw = self._fetcher(target)
-            for f in (json.loads(raw.decode("utf-8", errors="replace")).get("features") or [])[:max_items]:
+            for f in (json.loads(raw.decode("utf-8", errors="replace")).get("features") or []):
+                if len(out) >= max_items:
+                    break
                 fid = str(f.get("id") or "")
                 pr = f.get("properties") or {}
                 if fid and pr.get("mag") is not None:
                     mag = round(float(pr["mag"]), 2)
-                    out.append((f"usgs:{fid}", {"title": f"[地震平衡囊] M{mag} · {pr.get('place','')}"[:185], "summary": f"震级 M{mag}", "magnitude": mag, "severity": "high" if mag >= 4.5 else "info"}))
+                    # Filter insignificant micro-tremors (<M4.0) that carry zero human signal value
+                    if mag < 4.0:
+                        continue
+                    out.append((f"usgs:{fid}", {"title": f"[地震平衡囊] M{mag} · {pr.get('place','')}"[:185], "summary": f"显著地震监测 · 震级 M{mag} · 地点 {pr.get('place','')}", "magnitude": mag, "severity": "high" if mag >= 5.0 else "medium"}))
         elif kind == "meteo":
             raw = self._fetcher(target)
             arr = json.loads(raw.decode("utf-8", errors="replace"))
@@ -786,18 +879,24 @@ class AutopoieticSensorySystem(BaseSensor):
                 return organ, [], 0, 0
             # Organ sensitivity directly determines how many items it can perceive per harvest!
             max_items = max(1, min(10, int(round(float(organ.get("sensitivity", 0.45)) * 4.5))))
-            # Rotate through the organ's self-discovered sources
-            src = sources[self._cursor % len(sources)]
+            # Rotate through the organ's self-discovered sources; if the primary pick is
+            # domain-throttled, fall through to the next non-throttled source so organs never starve!
+            start_i = self._cursor % len(sources)
+            src = None
+            for off in range(len(sources)):
+                cand = sources[(start_i + off) % len(sources)]
+                probe_url = (
+                    f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(str(cand.get('target') or ''))}"
+                    if cand.get("kind") == "google_search"
+                    else str(cand.get("target") or "")
+                )
+                if self._check_domain_throttle(probe_url):
+                    src = cand
+                    break
+            if src is None:
+                return organ, [], 0, 0
             got: list[tuple[str, str, dict[str, Any]]] = []
             errs = 0
-            # Polite per-domain throttling prevents HTTP 429 stampedes across multiple organisms
-            probe_url = (
-                f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(str(src.get('target') or ''))}"
-                if src.get("kind") == "google_search"
-                else str(src.get("target") or "")
-            )
-            if not self._check_domain_throttle(probe_url):
-                return organ, [], 0, 0
             try:
                 rows = self._harvest_source(organ, src, topic, max_items)
                 src["yield"] = int(src.get("yield", 0)) + len(rows)
@@ -815,8 +914,11 @@ class AutopoieticSensorySystem(BaseSensor):
             organ["discovered_sources"] = sources
             return organ, got, len(got), errs
 
-        with ThreadPoolExecutor(max_workers=min(6, len(active_organs))) as pool:
-            futs = [pool.submit(_work, o) for o in active_organs]
+        # Fair round-robin organ ordering so the first organ never monopolizes shared domains
+        rot = self._cursor % len(active_organs)
+        ordered_organs = active_organs[rot:] + active_organs[:rot]
+        with ThreadPoolExecutor(max_workers=min(6, len(ordered_organs))) as pool:
+            futs = [pool.submit(_work, o) for o in ordered_organs]
             for fut in as_completed(futs):
                 try:
                     organ, rows, _raw_cnt, errs = fut.result()

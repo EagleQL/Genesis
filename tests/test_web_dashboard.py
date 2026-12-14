@@ -408,6 +408,34 @@ class WebDashboardTests(unittest.TestCase):
                 ctrl.stop()
                 rt.close()
 
+    def test_state_endpoint_supports_gzip_compression(self) -> None:
+        import gzip as _gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            stem = StemCell(rt, LocalHeuristicBrain(), goal="test gzip")
+            ctrl = ColonyController(rt, stem, auto_start=False)
+            srv = create_web_server(ctrl, host="127.0.0.1", port=0)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/state",
+                    headers={"Accept-Encoding": "gzip"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                    raw = _gzip.decompress(resp.read())
+                    data = json.loads(raw.decode("utf-8"))
+                    self.assertIn("organisms", data)
+                    self.assertIn("codex", data)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                ctrl.stop()
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()

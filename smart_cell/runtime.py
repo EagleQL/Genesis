@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 from pathlib import Path
@@ -705,13 +706,43 @@ class CellRuntime:
             self.bus.publish(sig)
         return self.bus.drain(on_dispatch=self.store.record_signal)
 
+    def collect_sensor_signals(self) -> list[Signal]:
+        """Poll all registered sensors concurrently (bounded pool) with per-sensor fault isolation."""
+        sensors = self.snapshot_sensors()
+        if not sensors:
+            return []
+        if len(sensors) == 1:
+            try:
+                return list(sensors[0].poll())
+            except Exception:
+                return []
+
+        collected: list[Signal] = []
+
+        def _safe_poll(s: BaseSensor) -> list[Signal]:
+            try:
+                return list(s.poll())
+            except Exception:
+                return []
+
+        workers = min(6, len(sensors))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_safe_poll, s) for s in sensors]
+            for fut in as_completed(futs):
+                try:
+                    collected.extend(fut.result())
+                except Exception:
+                    continue
+        return collected
+
+    def ingest_batch(self, signals: list[Signal]) -> int:
+        for sig in signals:
+            self.bus.publish(sig)
+        return self.bus.drain(on_dispatch=self.store.record_signal)
+
     def poll_sensors(self) -> int:
-        total_steps = 0
-        for sensor in self.snapshot_sensors():
-            for sig in sensor.poll():
-                self.bus.publish(sig)
-        total_steps += self.bus.drain(on_dispatch=self.store.record_signal)
-        return total_steps
+        signals = self.collect_sensor_signals()
+        return self.ingest_batch(signals)
 
     def metabolic_gc(self) -> list[tuple[CellRecord, str]]:
         dead = self.metabolism.basal_tick_and_gc()

@@ -728,6 +728,28 @@ class TestSpeciationAndDrilldown(unittest.TestCase):
             eco.grow_swarm_populations()
         pyr_mono = eco.pyramid_counts()
         self.assertTrue(pyr_mono["strict_monotonic"], str(pyr_mono["by_level_pop"]))
+        # Round 6 check: strict monotonicity MUST STILL hold under severe abiotic/energy contraction!
+        for _ in range(4):
+            eco.grow_swarm_populations(biosphere={"abiotic_pressure": 0.85})
+        pyr_stress = eco.pyramid_counts()
+        self.assertTrue(pyr_stress["strict_monotonic"], str(pyr_stress["by_level_pop"]))
+        # Round 10 check: even if the L0 basal producer swarm is artificially collapsed to a tiny
+        # population, the next growth tick MUST repair it back above L1 (never a pyramid inversion)!
+        l0_orgs = [
+            o for o in self.store.list_organisms(status="alive")
+            if int((o.traits or {}).get("target_tier", 1)) == 0
+        ]
+        if l0_orgs:
+            l0 = l0_orgs[0]
+            tr_l0 = dict(l0.traits or {})
+            tr_l0["population_size"] = 5
+            l0.traits = tr_l0
+            self.store.save_organism(l0)
+            eco.grow_swarm_populations()
+            pyr_repair = eco.pyramid_counts()
+            self.assertTrue(pyr_repair["strict_monotonic"], str(pyr_repair["by_level_pop"]))
+            repaired_pop = int((self.store.get_organism(l0.organism_id).traits or {}).get("population_size", 0))
+            self.assertGreater(repaired_pop, 5)
         from smart_cell.speciation import classify_signal_guild, infer_human_activity_mirror
         self.assertEqual(classify_signal_guild("env.game.session", {"title": "Steam 游戏"}), "game_feeder")
         self.assertEqual(classify_signal_guild("env.human.mission", {"title": "任务"}), "human_work_feeder")

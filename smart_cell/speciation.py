@@ -1462,10 +1462,10 @@ class OrganismEcologyEngine:
         has_basal_prime = any(
             o.organism_id != "org_prime"
             and str((o.traits or {}).get("base_clade") or o.species_code.split("__")[0]) == "prime_generalist"
-            and int((o.traits or {}).get("target_tier", 1)) <= 1
+            and int((o.traits or {}).get("target_tier", 1)) == 0
             for o in alive
         )
-        if has_basal_prime or len(alive) > self.max_alive_organisms:
+        if has_basal_prime or len(alive) > self.max_alive_organisms + 1:
             return None
         prime = self.runtime.store.get_organism("org_prime")
         if prime is None:
@@ -1573,15 +1573,18 @@ class OrganismEcologyEngine:
         for lvl in sorted(by_lvl.keys()):
             init_p, cap_p = default_population_bounds_for_level(lvl)
             group = by_lvl[lvl]
-            # Strict Lindeman ceiling: total biomass at level L <= 58% of level below it (when below exists!)
+            # Strict Lindeman ceiling: total biomass at level L <= 58% of level below it (never inverted even under stress!)
             lower_tot = sum(lvl_totals.get(lv, 0) for lv in range(0, lvl) if lv in lvl_totals)
             prev_lvl_tot = lvl_totals.get(lvl - 1, lower_tot)
-            level_total_cap = (
-                max(len(group) * 2, int(prev_lvl_tot * 0.58))
-                if (lvl >= 1 and prev_lvl_tot > 0)
-                else cap_p * max(1, len(group))
-            )
-            per_org_cap = max(2, min(cap_p, level_total_cap // max(1, len(group))))
+            # Resilience floor for primary producers (L0/L1) so transient energy dips never invert the base.
+            # L0 (ancestral basal swarm) floor = its full init_p biomass so it always outnumbers every upper tier.
+            min_floor_per_org = init_p if lvl == 0 else (26 if lvl == 1 else (2 if lvl == 2 else 1))
+            if lvl >= 1 and prev_lvl_tot > 0:
+                strict_total_cap = max(len(group), min(prev_lvl_tot - 1, int(prev_lvl_tot * 0.58)))
+            else:
+                strict_total_cap = cap_p * max(1, len(group))
+            per_org_cap = max(1, min(cap_p, strict_total_cap // max(1, len(group))))
+            eff_floor = min(min_floor_per_org, per_org_cap)
             tot_here = 0
             for o, oc in group:
                 tr = dict(o.traits or {})
@@ -1597,20 +1600,48 @@ class OrganismEcologyEngine:
                     if cur_p > per_org_cap:
                         # Strict Lindeman carrying ceiling: an upper tier cannot exceed lower-tier trophic support!
                         new_p = per_org_cap
-                    elif avg_e < 6.0 or ab_p >= 0.72:
-                        new_p = max(2, cur_p - max(1, int(round(cur_p * 0.12))))
+                    elif cur_p < eff_floor:
+                        # Producer base resilience recovery prevents trophic collapse inversion
+                        new_p = min(per_org_cap, max(eff_floor, cur_p + max(2, int(round((eff_floor - cur_p) * 0.5)))))
+                    elif avg_e < 5.5 or ab_p >= 0.72:
+                        new_p = max(eff_floor, cur_p - max(1, int(round(cur_p * 0.10))))
                     else:
                         eff_cap = max(min(init_p, per_org_cap), int(round(per_org_cap * max(0.4, 1.0 - ab_p * 0.45))))
                         delta = int(round(cur_p * r * max(0.05, 1.0 - cur_p / max(1, eff_cap))))
                         if delta == 0 and cur_p < eff_cap:
                             delta = 1
-                        new_p = max(2, min(per_org_cap, cur_p + delta))
+                        new_p = max(eff_floor, min(per_org_cap, cur_p + delta))
                 if tr.get("population_size") != new_p:
                     tr["population_size"] = new_p
                     o.traits = tr
                     self.runtime.store.save_organism(o)
                 tot_here += new_p
             lvl_totals[lvl] = tot_here
+
+        # 2) FINAL strict Lindeman post-pass (top-down): every level's total biomass MUST
+        # strictly exceed the level directly above it — never invert even after energy contraction!
+        lvl_keys = sorted(lvl_totals.keys())
+        for i in range(len(lvl_keys) - 1, 0, -1):
+            lower_lvl = lvl_keys[i - 1]
+            upper_lvl = lvl_keys[i]
+            if lvl_totals[lower_lvl] <= lvl_totals[upper_lvl]:
+                target = lvl_totals[upper_lvl] + 1
+                deficit = target - lvl_totals[lower_lvl]
+                group = by_lvl.get(lower_lvl, [])
+                if group:
+                    group.sort(key=lambda x: -(int((x[0].traits or {}).get("population_size", 0))))
+                    add_each = max(1, deficit // len(group))
+                    for o, _oc in group:
+                        tr = dict(o.traits or {})
+                        cur = int(tr.get("population_size", 0))
+                        boost = max(add_each, min(deficit, 1))
+                        tr["population_size"] = cur + boost
+                        o.traits = tr
+                        self.runtime.store.save_organism(o)
+                        deficit -= boost
+                        if deficit <= 0:
+                            break
+                lvl_totals[lower_lvl] = target
 
     def pyramid_counts(self) -> dict[str, int]:
         alive = self.runtime.store.list_organisms(status="alive")

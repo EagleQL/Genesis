@@ -198,6 +198,66 @@ class SymbolicEgglogBrainTests(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_fetch_body_strips_css_nav_boilerplate_and_correlate_dedups_self(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            try:
+                noisy_html = (
+                    "<html><head><style>.hero { font-size: 16px; display: flex; }</style></head>"
+                    "<body><header><nav>Skip to content Navigation Menu Sign in Sign up</nav></header>"
+                    "<article><p>.btn { color: red; padding: 8px; }</p>"
+                    "<p>核心进展：量子纠错芯片实现千比特逻辑稳定性突破，错误率下降一个数量级。</p>"
+                    "<p>工程影响：新架构可在室温边缘服务器部署轻量级符号推理验证器。</p></article>"
+                    "<footer>All rights reserved Privacy Policy</footer></body></html>"
+                ).encode("utf-8")
+                brain = EgglogSymbolicBrain(rt, fetcher=lambda u: noisy_html)
+                res = brain.execute_pipeline(
+                    '(EmitDigest (CrossCorrelate (ExtractBullets (FetchBody (Raw "env.world")) 4)) "info")',
+                    {
+                        "title": "[BBC] 量子纠错芯片实现突破",
+                        "summary": "{'organism': 'Prime', 'title': '量子纠错芯片实现突破', 'summary': '原始摘要'}",
+                        "url": "https://news.example.com/quantum-1",
+                    },
+                    recent_signals=[
+                        {"payload": {"title": "[广域游牧体 G11#289] [BBC] 量子纠错芯片实现突破"}},  # self-duplicate MUST be ignored!
+                        {"payload": {"title": "[ArXiv] 量子纠错芯片与符号验证器联合基准发布"}},       # distinct real correlation!
+                    ],
+                )
+                out = res["output"]
+                body = out["digest_body"]
+                self.assertIn("量子纠错芯片实现千比特逻辑稳定性突破", body)
+                self.assertNotIn("Skip to content", body)
+                self.assertNotIn("font-size", body)
+                self.assertNotIn("{'organism'", body)
+                # Self-duplicate with species prefix MUST NOT appear in related, while true ArXiv correlation DOES!
+                self.assertEqual(len(out["related"]), 1)
+                self.assertIn("联合基准发布", out["related"][0])
+
+                # Round 2 check: internal organism lifecycle & bot self-echoes are filtered cleanly from user.digest
+                prime = rt.store.get_organism("org_prime")
+                prime.traits = {**(prime.traits or {}), "egglog_pipeline": '(EmitDigest (Dedup (Raw "env.all")) "info")'}
+                rt.store.save_organism(prime)
+                self.assertIsNone(brain.enrich_output_payload(Signal("user.digest", "o1", {"title": "env.organism.extinct", "body": "env.organism.extinct"})))
+                self.assertIsNone(brain.enrich_output_payload(Signal("user.digest", "o1", {"title": "[GitHub Create] foo/bar", "body": "dependabot[bot] -> foo/bar"})))
+                self.assertIsNone(brain.enrich_output_payload(Signal("user.digest", "o1", {"title": "已合成并写入受限知识简报 notes/brief_1.md", "body": "ok"})))
+                # Round 9 check: calm price/weather routine snapshots are filtered even for newborn organisms without own pipeline,
+                # AND newborn organisms inherit Prime's canonical egglog pipeline automatically!
+                from smart_cell.types import CellTier, OrganismRecord
+                rt.store.save_organism(OrganismRecord(organism_id="org_newborn", name="新生幼体", species_code="frontier_nomad", stem_goal="test", parent_organism_id="org_prime", traits={}))
+                rt.mount_differentiated_cell(
+                    name="nb_out", role="nb", subscribes=["tissue.x"], emits=["user.digest"],
+                    code="def handle(s): return [{'topic':'user.digest','payload':{'title':'x'}}]",
+                    smoke_tests=[{"signal": {"topic": "tissue.x", "payload": {}}, "expect_min_events": 1}],
+                    rationale="nb", tier=CellTier.ORGAN.value, organism_id="org_newborn",
+                )
+                nb_cid = [c.cell_id for c in rt.store.alive_cells() if c.name == "nb_out"][0]
+                self.assertIsNone(brain.enrich_output_payload(Signal("user.digest", nb_cid, {"title": "[行情电感] NEAR $2.50", "body": "平稳巡检 · 24h 涨跌幅 -0.78%"})))
+                nb_res = brain.enrich_output_payload(Signal("user.digest", nb_cid, {"title": "AI Agent Runtime", "body": "热度 95", "url": "https://example.com/news/1"}))
+                self.assertIsNotNone(nb_res)
+                self.assertEqual(nb_res.get("egglog_tokens"), 0)
+            finally:
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()

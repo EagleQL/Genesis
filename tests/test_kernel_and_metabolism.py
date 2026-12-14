@@ -419,5 +419,37 @@ class KernelAndMetabolismTests(unittest.TestCase):
                 rt.close()
 
 
+    def test_parallel_sensor_polling_and_fault_isolation(self) -> None:
+        import time as _time
+        from smart_cell.sensors import BaseSensor
+
+        class _SlowSensor(BaseSensor):
+            def __init__(self, sid: str, delay: float, boom: bool = False) -> None:
+                self.sensor_id = sid
+                self._delay = delay
+                self._boom = boom
+
+            def poll(self):
+                _time.sleep(self._delay)
+                if self._boom:
+                    raise RuntimeError("simulated sensor outage")
+                return [Signal(f"env.par.{self.sensor_id}", self.sensor_id, {"ok": True})]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            try:
+                for i in range(4):
+                    rt.register_sensor(_SlowSensor(f"s{i}", 0.15, boom=(i == 1)))
+                t0 = _time.perf_counter()
+                sigs = rt.collect_sensor_signals()
+                elapsed = _time.perf_counter() - t0
+                # 4 sensors x 0.15s in parallel MUST finish well under 0.45s (serial would be >=0.60s)
+                self.assertLess(elapsed, 0.45)
+                # Failing sensor s1 is isolated; the other 3 healthy sensors still emit!
+                self.assertEqual(len(sigs), 3)
+            finally:
+                rt.close()
+
+
 if __name__ == "__main__":
     unittest.main()

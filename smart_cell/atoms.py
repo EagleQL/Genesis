@@ -193,6 +193,7 @@ class AtomicUnitRegistry:
                     "updated_at": now,
                 }
             )
+        self.runtime.store.retire_unused_atoms(set(groups.keys()))
         return self.summary()
 
     def converge_redundant_atoms(
@@ -314,17 +315,17 @@ class AtomicUnitRegistry:
 
     def summary(self) -> dict[str, Any]:
         alive = [c for c in self.runtime.store.alive_cells() if c.kind == "differentiated"]
-        atoms = self.runtime.store.list_functional_atoms(limit=120)
-        active_atoms = [a for a in atoms if a["status"] == "active"]
-        converged_atoms = [a for a in atoms if a["status"] == "converged"]
+        st_counts = self.runtime.store.functional_atoms_stats()
+        atoms = self.runtime.store.list_functional_atoms(status="active", limit=30)
         total_cells = len(alive)
         unique_active = len({c.atom_id for c in alive if c.atom_id})
         sharing_ratio = round(1.0 - (unique_active / max(1, total_cells)), 3) if total_cells else 0.0
         return {
             "total_alive_cells": total_cells,
             "unique_active_atoms": unique_active,
-            "converged_atom_count": len(converged_atoms),
-            "total_merges": sum(int(a.get("convergence_count", 0)) for a in active_atoms),
+            "converged_atom_count": st_counts["converged"],
+            "retired_atom_count": st_counts["retired"],
+            "total_merges": st_counts["total_merges"],
             "convergence_ratio": sharing_ratio,
             "top_atoms": [
                 {

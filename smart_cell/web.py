@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -229,9 +230,14 @@ def build_capabilities_summary(
     if recent_evolved:
         latest_evolved = recent_evolved[0]
 
+    # Keep all currently alive capabilities + newest 60 retired ones so payload stays lean over long runs
+    rev_all = list(reversed(all_caps))
+    alive_caps = [c for c in rev_all if c.get("status") == CellStatus.ALIVE.value]
+    retired_caps = [c for c in rev_all if c.get("status") != CellStatus.ALIVE.value][:60]
     return {
         "current": current_caps,
-        "all": list(reversed(all_caps)),
+        "all": alive_caps + retired_caps,
+        "all_total_count": len(all_caps),
         "latest_evolved": latest_evolved,
         "recent_evolved": recent_evolved,
         "uncovered_sensor_topics": uncovered,
@@ -538,7 +544,7 @@ def build_lifecycle_stats(
             "recent_seconds_per_year": recent_seconds_per_year,
             "time_acceleration": time_acceleration,
             "major_upgrades_count": completed_years,
-            "upgrades": list(reversed(upgrades)),
+            "upgrades": list(reversed(upgrades))[:40],
         },
         "totals": {
             "species_count": len(species_list),
@@ -553,7 +559,10 @@ def build_lifecycle_stats(
             "overall_survival_rate": overall_survival,
             "overall_adaptation_rate": overall_adaptation,
         },
-        "species": species_list,
+        "species": (
+            [s for s in species_list if s["alive_cells"] > 0]
+            + [s for s in species_list if s["alive_cells"] == 0][:40]
+        ),
     }
 
 
@@ -576,6 +585,9 @@ class ColonyController:
     ) -> None:
         self.runtime = runtime
         self.stem = stem
+        # Live server wall-clock basal GC cadence (decouples energy drain from fast parallel polling!)
+        if self.stem.basal_gc_min_interval_s <= 0.0:
+            self.stem.basal_gc_min_interval_s = 28.0
         self.webhook_sensor = webhook_sensor
         self.stimulus_sensor = stimulus_sensor
         self.sensory_system = sensory_system or AutopoieticSensorySystem(
@@ -600,6 +612,8 @@ class ColonyController:
         self._state_cache: dict[str, Any] | None = None
         self._state_cache_ts: float = 0.0
         self._state_cache_ttl_s: float = 1.0
+        self._state_rebuilding: bool = False
+        self._state_build_lock = threading.Lock()
         self._evolve_lock = threading.Lock()
         self._forage_lock = threading.Lock()
         self._explore_lock = threading.Lock()
@@ -1370,8 +1384,10 @@ class ColonyController:
         threading.Thread(target=_worker, daemon=True).start()
 
     def trigger_poll(self, auto_evolve: bool = False) -> dict[str, Any]:
+        # Run network/disk sensor polling in parallel OUTSIDE self._lock so API/controls never stall!
+        collected = self.runtime.collect_sensor_signals()
         with self._lock:
-            dispatched = self.runtime.poll_sensors()
+            dispatched = self.runtime.ingest_batch(collected)
             self.poll_count += 1
             should_evolve = auto_evolve and (self.poll_count % self.evolve_every == 0)
             should_forage = (
@@ -1626,11 +1642,48 @@ class ColonyController:
         }
 
     def get_state(self, fresh: bool = False) -> dict[str, Any]:
+        """Stale-while-revalidate: /api/state GET never blocks on a full multi-SQLite rebuild.
+        Returns the cached snapshot instantly and refreshes it in the background when stale."""
         now_m = time.monotonic()
-        if not fresh:
+        with self._state_cache_lock:
+            cached = self._state_cache
+            fresh_enough = cached is not None and (now_m - self._state_cache_ts) < self._state_cache_ttl_s
+        if fresh:
+            return self._build_state()
+        if fresh_enough:
+            return cached
+        if cached is not None:
+            self._kick_state_rebuild()
+            return cached
+        # Single-flight cold/just-invalidated rebuild: at most ONE thread builds; others wait briefly
+        # and then serve the freshly built snapshot, so concurrent GETs never multiply slow builds.
+        with self._state_build_lock:
             with self._state_cache_lock:
-                if self._state_cache is not None and (now_m - self._state_cache_ts) < self._state_cache_ttl_s:
-                    return self._state_cache
+                built_now = self._state_cache
+                if built_now is not None:
+                    return built_now
+            return self._build_state()
+
+    def _kick_state_rebuild(self) -> None:
+        with self._state_cache_lock:
+            if self._state_rebuilding:
+                return
+            self._state_rebuilding = True
+        threading.Thread(target=self._rebuild_state_bg, daemon=True).start()
+
+    def _rebuild_state_bg(self) -> None:
+        try:
+            state = self._build_state()
+            with self._state_cache_lock:
+                self._state_cache = state
+                self._state_cache_ts = time.monotonic()
+        except Exception:
+            pass
+        finally:
+            with self._state_cache_lock:
+                self._state_rebuilding = False
+
+    def _build_state(self) -> dict[str, Any]:
         if True:
             cells = self.runtime.store.list_cells()
             outputs = self.runtime.store.list_outputs(limit=30)
@@ -1815,7 +1868,14 @@ class ColonyController:
                 "explorer": explorer_state,
                 "agency": agency_state,
                 "organism": organism_mind,
-                "organisms": organisms_tree,
+                "organisms": (
+                    alive_orgs_list
+                    + sorted(
+                        extinct_orgs_list,
+                        key=lambda o: float(o.get("extinct_at") or o.get("created_at") or 0.0),
+                        reverse=True,
+                    )[:32]
+                ),
                 "macro_ecology": macro_ecology,
                 "missions": self.runtime.store.list_missions(limit=25),
                 "speciation": {
@@ -1865,8 +1925,14 @@ def create_web_server(
 
         def _send_json(self, status: int, data: dict[str, Any]) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            use_gzip = len(body) >= 4096 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=5)
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

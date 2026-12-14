@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import ast as py_ast
 import hashlib
 import html as html_lib
+import json as py_json
 import re
 import threading
 import time
@@ -76,6 +78,108 @@ EGGLOG_CORE_PRELUDE = """
 (rule ((org_guild o g) (owner_focus g))
       ((need_upgrade o "align_owner_score" "命中主人当前活跃习惯食谱，Datalog规则自动加挂ScoreOwner相关性评分")))
 """
+
+
+_BOILERPLATE_RE = re.compile(
+    r"(?:skip to content|navigation menu|sign in|sign up|toggle navigation|cookie policy|accept cookies|"
+    r"all rights reserved|privacy policy|terms of service|@media\b|font-size\s*:|background-color\s*:|"
+    r"display\s*:\s*(?:flex|grid|none|block)|border-radius\s*:|margin\s*:|padding\s*:)",
+    re.I,
+)
+_CORR_STOPWORDS: frozenset[str] = frozenset({
+    "wiki", "github", "push", "pull", "issue", "create", "delete", "news", "arxiv",
+    "http", "https", "www", "com", "org", "env", "the", "and", "for", "with", "from",
+    "that", "this", "into", "over", "about", "after", "under", "update", "event",
+})
+
+
+def _strip_brackets_prefix(title: str) -> str:
+    s = str(title or "").strip()
+    while s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            break
+        s = s[end + 1 :].strip()
+    return s
+
+
+def _semantic_tokens(text: str) -> set[str]:
+    low = text.lower()
+    toks = {w for w in re.findall(r"[a-z0-9]{4,}", low) if w not in _CORR_STOPWORDS}
+    for chunk in re.findall(r"[\u4e00-\u9fff]{2,}", low):
+        if len(chunk) == 2:
+            toks.add(chunk)
+        else:
+            for i in range(len(chunk) - 1):
+                toks.add(chunk[i : i + 2])
+    return toks
+
+
+def _is_clean_prose_line(s: str) -> bool:
+    txt = s.strip()
+    if len(txt) < 16:
+        return False
+    if _BOILERPLATE_RE.search(txt):
+        return False
+    # Reject CSS/code blocks or raw dict dumps with high punctuation ratio
+    if ("{" in txt and "}" in txt and ":" in txt) or txt.startswith((".", "#", "@", "/*", "{")):
+        return False
+    punct = sum(1 for ch in txt if ch in "{}[];=<>\\|")
+    if punct >= max(4, len(txt) // 10):
+        return False
+    return True
+
+
+def _unwrap_summary_text(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if txt.startswith("{") and txt.endswith("}"):
+        try:
+            obj = py_ast.literal_eval(txt)
+            if isinstance(obj, dict):
+                parts = [str(obj.get(k) or "").strip() for k in ("summary", "body", "title") if obj.get(k)]
+                deduped = list(dict.fromkeys(p for p in parts if p and not p.startswith("env •")))
+                if deduped:
+                    return " — ".join(deduped)
+        except Exception:
+            pass
+    return txt
+
+
+def _extract_clean_article_text(raw_html: str) -> str:
+    """Extract clean semantic prose paragraphs from HTML, stripping CSS, navbars, headers, footers, and forms."""
+    # Remove non-content structural blocks first
+    stripped = re.sub(r"(?is)<!--.*?-->", " ", raw_html)
+    stripped = re.sub(
+        r"(?is)<(script|style|noscript|svg|nav|header|footer|aside|form|button|select|iframe)[^>]*>.*?</\1>",
+        " ",
+        stripped,
+    )
+    # Prefer <article> or <main> container when present
+    m_art = re.search(r"(?is)<article\b[^>]*>(.*?)</article>", stripped) or re.search(
+        r"(?is)<main\b[^>]*>(.*?)</main>", stripped
+    )
+    scope = m_art.group(1) if m_art else stripped
+
+    # Extract clean <p> and <li> paragraphs first
+    paras: list[str] = []
+    for pm in re.finditer(r"(?is)<(?:p|li|h2|h3)\b[^>]*>(.*?)</(?:p|li|h2|h3)>", scope):
+        plain = re.sub(r"(?s)<[^>]+>", " ", pm.group(1))
+        plain = re.sub(r"\s+", " ", html_lib.unescape(plain)).strip()
+        if _is_clean_prose_line(plain):
+            paras.append(plain)
+        if sum(len(x) for x in paras) >= 2200:
+            break
+    if paras:
+        return "\n".join(paras)[:2400]
+
+    # Fallback: stripped scope filtered line-by-line
+    plain_all = re.sub(r"(?s)<[^>]+>", "\n", scope)
+    lines = [
+        re.sub(r"\s+", " ", html_lib.unescape(ln)).strip()
+        for ln in plain_all.splitlines()
+    ]
+    good = [ln for ln in lines if _is_clean_prose_line(ln)]
+    return "\n".join(good)[:2400]
 
 
 def _esc_str(s: str) -> str:
@@ -329,8 +433,38 @@ class EgglogSymbolicBrain:
         org = self.runtime.store.get_organism(org_id)
         if org is None:
             return payload
+        # Always filter internal echoes, bot spam, and routine calm telemetry BEFORE pipeline lookup
+        # so newborn organisms without their own evolved pipeline yet can never leak low-value noise!
+        raw_title_chk = str(payload.get("title") or "")
+        raw_body_chk = str(payload.get("body") or payload.get("summary") or "")
+        low_chk = (raw_title_chk + " " + raw_body_chk).lower()
+        if severity != "critical" and (
+            "env.organism." in low_chk
+            or "已合成并写入受限知识简报" in raw_title_chk
+            or "已更新结构化情报索引" in raw_title_chk
+            or "已追加生命体演化自省日记" in raw_title_chk
+            or "已导出宿主机协作行动卡片" in raw_title_chk
+            or "平稳巡检" in raw_body_chk
+            or "[气象平衡囊]" in raw_title_chk
+            or "house of representatives election" in low_chk
+            or "[bot] ->" in low_chk
+            or "dependabot[bot]" in low_chk
+            or "zackbot" in low_chk
+        ):
+            self.total_outputs_filtered += 1
+            return None
+
         tr = org.traits or {}
         pipe = str(tr.get("egglog_pipeline") or "").strip()
+        if not pipe:
+            # Inherit parent's or Prime's evolved canonical pipeline so newborn organisms immediately
+            # enrich digests (article fetch + bullets + cross-correlation) at 0 tokens!
+            fallback_ids = ([org.parent_organism_id] if org.parent_organism_id else []) + ["org_prime"]
+            for fid in fallback_ids:
+                forg = self.runtime.store.get_organism(fid)
+                if forg and isinstance(forg.traits, dict) and str(forg.traits.get("egglog_pipeline") or "").strip():
+                    pipe = str(forg.traits["egglog_pipeline"]).strip()
+                    break
         if not pipe:
             return payload
 
@@ -767,12 +901,14 @@ class EgglogSymbolicBrain:
             op = node[0]
             if op == "Raw":
                 trace.append(f"Raw({node[1] if len(node) > 1 else topic})")
+                raw_sum = _unwrap_summary_text(str(signal_payload.get("summary") or signal_payload.get("body") or ""))
+                raw_body = _unwrap_summary_text(str(signal_payload.get("body") or ""))
                 return {
                     "topic": topic,
                     "title": str(signal_payload.get("title") or ""),
-                    "summary": str(signal_payload.get("summary") or signal_payload.get("body") or ""),
+                    "summary": raw_sum,
                     "url": str(signal_payload.get("url") or signal_payload.get("link") or ""),
-                    "body_text": str(signal_payload.get("body") or ""),
+                    "body_text": raw_body if raw_body != raw_sum else "",
                     "bullets": [],
                     "related": [],
                     "relevance": 0.5,
@@ -820,11 +956,33 @@ class EgglogSymbolicBrain:
                         trace.append(f"FetchBody(domain_backoff:{host})")
                         return ctx
                     try:
-                        raw = self._fetcher(url).decode("utf-8", errors="replace")
-                        cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
-                        cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
-                        cleaned = re.sub(r"\s+", " ", html_lib.unescape(cleaned)).strip()
-                        ctx["body_text"] = cleaned[:2400]
+                        # For GitHub repo URLs, query structured GitHub REST API instead of scraping HTML navbars!
+                        gh_m = re.match(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$", url.strip())
+                        if gh_m and self._fetcher == self._default_http_get:
+                            api_u = f"https://api.github.com/repos/{gh_m.group(1)}/{gh_m.group(2)}"
+                            gh_raw = self._fetcher(api_u).decode("utf-8", errors="replace")
+                            gh_obj = py_json.loads(gh_raw)
+                            if isinstance(gh_obj, dict) and gh_obj.get("full_name"):
+                                desc = str(gh_obj.get("description") or "").strip()
+                                lang = str(gh_obj.get("language") or "未知语言")
+                                stars = int(gh_obj.get("stargazers_count") or 0)
+                                forks = int(gh_obj.get("forks_count") or 0)
+                                topics = ", ".join((gh_obj.get("topics") or [])[:5])
+                                # Drop 0-star personal staging/throwaway repos from polluting human digests!
+                                if stars < 3 and forks == 0:
+                                    ctx["low_signal_noise"] = True
+                                    trace.append(f"FetchBody(low_star_gh_dropped:★{stars})")
+                                    return None
+                                ctx["body_text"] = (
+                                    f"开源项目 {gh_obj['full_name']}（主要语言：{lang}，Stars：{stars}，Forks：{forks}）。\n"
+                                    f"项目简介：{desc or '活跃开源代码库'}。"
+                                    + (f"\n技术标签：{topics}。" if topics else "")
+                                )
+                            else:
+                                ctx["body_text"] = ""
+                        else:
+                            raw = self._fetcher(url).decode("utf-8", errors="replace")
+                            ctx["body_text"] = _extract_clean_article_text(raw)
                         if host:
                             self._domain_fail_counts.pop(host, None)
                             self._domain_cooldown_until.pop(host, None)
@@ -842,41 +1000,50 @@ class EgglogSymbolicBrain:
 
             if op == "ExtractBullets":
                 n = max(1, min(6, int(node[2]) if len(node) > 2 else 4))
-                source_txt = ctx.get("body_text") or ctx.get("summary") or ctx.get("title")
-                # Deterministic 0-token extractive key-point synthesizer
-                sents = [
-                    s.strip()
-                    for s in re.split(r"[。！？!?.\n]+", source_txt)
-                    if len(s.strip()) >= 14
-                ]
+                source_txt = _unwrap_summary_text(ctx.get("body_text") or ctx.get("summary") or ctx.get("title"))
+                # Split only on real sentence endings (never split dotted identifiers like env.organism.extinct or v1.2!)
+                raw_sents = re.split(r"(?:[。！？\n]+|(?<=[^\dA-Za-z])[.!?](?:\s+|$)|(?<=[A-Za-z]{2})[.!?]\s+)", source_txt)
                 seen_s: set[str] = set()
                 bullets: list[str] = []
-                for s in sents:
-                    key = s[:28].lower()
+                for s in raw_sents:
+                    cand = s.strip()
+                    if not _is_clean_prose_line(cand):
+                        continue
+                    key = cand[:32].lower()
                     if key in seen_s:
                         continue
                     seen_s.add(key)
-                    bullets.append(s[:160])
+                    bullets.append(cand[:160])
                     if len(bullets) >= n:
                         break
-                if not bullets and ctx["title"]:
-                    bullets = [ctx["title"]]
+                if not bullets:
+                    fallback = _unwrap_summary_text(ctx.get("summary") or ctx.get("title") or "")
+                    if fallback:
+                        bullets = [fallback[:160]]
                 ctx["bullets"] = bullets
                 trace.append(f"ExtractBullets({len(bullets)})")
                 return ctx
 
             if op == "CrossCorrelate":
-                sigs = recent_signals if recent_signals is not None else self.runtime.store.recent_signals(limit=30)
-                words = {w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}|[\u4e00-\u9fff]{2,}", ctx["title"])}
+                sigs = recent_signals if recent_signals is not None else self.runtime.store.recent_signals(limit=40)
+                norm_cur = _strip_brackets_prefix(ctx["title"]).lower()
+                words = _semantic_tokens(norm_cur)
                 matches: list[str] = []
+                seen_norms: set[str] = {norm_cur}
                 for s in sigs:
                     p = s.get("payload") if isinstance(s.get("payload"), dict) else {}
-                    t2 = str(p.get("title") or "")
-                    if not t2 or t2 == ctx["title"]:
+                    t2 = str(p.get("title") or "").strip()
+                    if not t2:
                         continue
-                    w2 = {w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}|[\u4e00-\u9fff]{2,}", t2)}
-                    if words and (words & w2):
-                        matches.append(t2[:90])
+                    norm_t2 = _strip_brackets_prefix(t2).lower()
+                    if not norm_t2 or norm_t2 in seen_norms or norm_t2 in norm_cur or norm_cur in norm_t2:
+                        continue
+                    w2 = _semantic_tokens(norm_t2)
+                    overlap = words & w2
+                    # Require meaningful semantic overlap (2+ substantive tokens or 1 rare 7+ char ASCII domain term)
+                    if len(overlap) >= 2 or any(len(tok) >= 7 and tok.isascii() for tok in overlap):
+                        seen_norms.add(norm_t2)
+                        matches.append(_strip_brackets_prefix(t2)[:90])
                         if len(matches) >= 3:
                             break
                 ctx["related"] = matches

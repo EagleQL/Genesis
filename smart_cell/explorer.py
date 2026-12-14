@@ -335,10 +335,15 @@ class OrganismExplorer:
             "after", "about", "what", "how", "why", "new", "show", "ask",
             "high", "critical", "medium", "warn", "error", "info", "alert",
             "incident", "spike", "canary", "rollback", "service", "worker",
+            "organism", "digested", "extinct", "thanatosis", "biosphere", "intel",
+            "wiki", "github", "push", "pull", "issue", "create", "reverted",
+            "undraft", "cell", "tissue", "organ", "prime", "signal", "digest",
         }
         for s in recent:
             src = str(s.get("source") or "")
-            if "stimulus" in src:
+            tp = str(s.get("topic") or "")
+            # Only derive curiosity from real external web/news/research/host signals, never internal lifecycle events!
+            if "stimulus" in src or not tp.startswith(("env.world.", "env.rss.", "env.host.", "env.internet.")):
                 continue
             p = s.get("payload") if isinstance(s.get("payload"), dict) else {}
             title = str(p.get("title") or "")

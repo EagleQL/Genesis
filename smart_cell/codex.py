@@ -600,6 +600,20 @@ def build_codex_and_chronicle(
         "maladapted_fossils": sum(1 for o in organisms_tree if (o.get("traits") or {}).get("speciation_stage") == "maladapted_fossil"),
     }
 
+    # Bound serialized lineage_graph & milestones so long-running colonies never bloat /api/state to multi-MB
+    if len(nodes) > 72:
+        priority_nodes = [n for n in nodes if n.get("status") in ("alive", "endosymbiont") or n.get("id") == "org_prime"]
+        p_ids = {n["id"] for n in priority_nodes}
+        other_nodes = [n for n in nodes if n["id"] not in p_ids]
+        other_nodes.sort(key=lambda n: (float(n.get("extinct_at") or n.get("created_at") or 0.0)), reverse=True)
+        keep_n = max(0, 72 - len(priority_nodes))
+        visible_nodes = priority_nodes + other_nodes[:keep_n]
+        visible_ids = {n["id"] for n in visible_nodes}
+        visible_edges = [e for e in edges if e.get("from") in visible_ids and e.get("to") in visible_ids][:140]
+    else:
+        visible_nodes = nodes
+        visible_edges = edges[:140]
+
     return {
         "summary": summary,
         "pyramid": pyramid,
@@ -607,6 +621,6 @@ def build_codex_and_chronicle(
         "clade_trees": clade_trees,
         "morphology_codex": clade_trees.get("prime_generalist", []),
         "species_codex": species_codex,
-        "lineage_graph": {"nodes": nodes, "edges": edges},
-        "milestones": milestones,
+        "lineage_graph": {"nodes": visible_nodes, "edges": visible_edges},
+        "milestones": milestones[:80],
     }
