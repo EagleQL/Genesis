@@ -848,6 +848,15 @@ class StateStore:
             ).fetchone()
         return r is not None
 
+    def get_feedback_verdict(self, output_id: str) -> int:
+        """Current human verdict for an output: +1, -1, or 0 (unrated)."""
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT score FROM feedback WHERE output_id = ? ORDER BY id DESC LIMIT 1",
+                (output_id,),
+            ).fetchone()
+        return int(r["score"]) if r else 0
+
     def recent_feedback(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(

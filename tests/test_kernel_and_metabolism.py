@@ -451,5 +451,52 @@ class KernelAndMetabolismTests(unittest.TestCase):
                 rt.close()
 
 
+    def test_feedback_vote_flip_is_net_one_vote_and_idempotent(self) -> None:
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = MetabolicConfig(
+                initial_energy=12.0,
+                basal_decay=0.0,
+                positive_feedback_reward=4.0,
+                negative_feedback_penalty=4.0,
+            )
+            rt = CellRuntime(tmp, metabolic_config=cfg)
+            try:
+                code = "def handle(signal):\n return [{'topic': 'user.digest', 'payload': {'title': 'x', 'body': 'y', 'severity': 'info'}}]\n"
+                ok1, l1 = rt.mount_differentiated_cell(
+                    "fb_organ", "fb", ["tissue.fb"], ["user.digest"], code,
+                    [{"signal": Signal("tissue.fb", "t", {}).to_dict(), "expect_topics": ["user.digest"]}],
+                    "test", tier="organ",
+                )
+                self.assertTrue(ok1 and isinstance(l1, CellRecord))
+                rt.ingest_signal(Signal("tissue.fb", "env:test", {}))
+                out_id = rt.store.list_outputs()[0].output_id
+                e0 = rt.store.get_cell(l1.cell_id).energy
+
+                # 1) First +1 applies +4.0 E and positive_feedback=1
+                ok, affected = rt.submit_feedback(out_id, +1, "useful")
+                self.assertTrue(ok and affected)
+                c = rt.store.get_cell(l1.cell_id)
+                self.assertAlmostEqual(c.energy, e0 + 4.0, places=3)
+                self.assertEqual(c.positive_feedback, 1)
+
+                # 2) Flip to -1 reverts the +4.0 then applies -4.0 -> net -4.0 from baseline
+                ok, affected = rt.submit_feedback(out_id, -1, "noise after all")
+                self.assertTrue(ok and affected)
+                c = rt.store.get_cell(l1.cell_id)
+                self.assertAlmostEqual(c.energy, e0 - 4.0, places=3)
+                self.assertEqual(c.positive_feedback, 0)
+                self.assertEqual(c.negative_feedback, 1)
+
+                # 3) Repeating the SAME verdict (-1) is an idempotent no-op
+                ok, affected = rt.submit_feedback(out_id, -1, "noise again")
+                self.assertFalse(ok)
+                c = rt.store.get_cell(l1.cell_id)
+                self.assertAlmostEqual(c.energy, e0 - 4.0, places=3)
+                self.assertEqual(rt.store.get_feedback_verdict(out_id), -1)
+            finally:
+                rt.close()
+
+
 if __name__ == "__main__":
     unittest.main()

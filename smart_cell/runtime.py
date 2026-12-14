@@ -757,9 +757,12 @@ class CellRuntime:
         out = self.store.get_output(output_id)
         if not out:
             return False, []
-        # One human verdict per output — idempotent, prevents infinite +1/-1 energy farming
-        if self.store.has_feedback(output_id):
+        cur = self.store.get_feedback_verdict(output_id)
+        # Same verdict = idempotent no-op; flipping re-applies the net energy delta.
+        if cur == score:
             return False, []
+        if cur != 0:
+            self.metabolism.revert_feedback(out.trace_id, cur, note)
         self.store.record_feedback(output_id, score, note)
         affected = self.metabolism.apply_feedback(out.trace_id, score, note)
         self.ingest_signal(
@@ -771,6 +774,7 @@ class CellRuntime:
                     "source_cell": out.source_cell,
                     "score": score,
                     "note": note,
+                    "flipped": cur != 0,
                     "affected_cells": affected,
                 },
                 trace_id=out.trace_id,

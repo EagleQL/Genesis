@@ -243,6 +243,29 @@ class Metabolism:
                 )
         return affected
 
+    def revert_feedback(self, trace_id: str, score: int, note: str = "") -> list[str]:
+        """Undo a previously applied feedback verdict (used when a human flips their vote)."""
+        affected = self.store.trace_cells(trace_id)
+        for cid in affected:
+            cell = self.store.get_cell(cid)
+            if not cell or cell.status != CellStatus.ALIVE.value:
+                continue
+            if score > 0:
+                cell.positive_feedback = max(0, cell.positive_feedback - 1)
+                self.adjust(
+                    cell,
+                    -self.config.positive_feedback_reward,
+                    f"user_unpositive:{note[:40]}",
+                )
+            elif score < 0:
+                cell.negative_feedback = max(0, cell.negative_feedback - 1)
+                self.adjust(
+                    cell,
+                    +self.config.negative_feedback_penalty,
+                    f"user_unnegative:{note[:40]}",
+                )
+        return affected
+
     @staticmethod
     def _is_dormant_eligible(cell: CellRecord) -> bool:
         """Healthy cells that have either proven themselves or guard low-frequency async streams

@@ -1487,19 +1487,28 @@ class ColonyController:
     def submit_feedback(
         self, output_id: str, score: int, note: str = ""
     ) -> dict[str, Any]:
-        if self.runtime.store.has_feedback(output_id):
+        cur = self.runtime.store.get_feedback_verdict(output_id)
+        if cur == score:
             return {
                 "ok": True,
                 "output_id": output_id,
                 "score": score,
                 "affected": [],
                 "already": True,
+                "flipped": False,
             }
         with self._lock:
             ok, affected = self.runtime.submit_feedback(output_id, score, note)
         if ok:
             self._broadcast_state()
-        return {"ok": ok, "output_id": output_id, "score": score, "affected": affected, "already": False}
+        return {
+            "ok": ok,
+            "output_id": output_id,
+            "score": score,
+            "affected": affected,
+            "already": False,
+            "flipped": cur != 0,
+        }
 
     def search_outputs(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
         """Full-history keyword search so users can locate OLD outputs for feedback."""
