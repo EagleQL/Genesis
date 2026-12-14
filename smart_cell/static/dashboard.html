@@ -4866,9 +4866,24 @@ function renderStream(s) {
 }
 
 let OUTPUT_SEARCH = "";
+let _searchTimer = null;
+let _serverResults = null;
 function onOutputSearch(v) {
-  OUTPUT_SEARCH = (v || "").trim().toLowerCase();
-  if (STATE) renderOutputsPane(STATE.outputs || []);
+  OUTPUT_SEARCH = (v || "").trim();
+  clearTimeout(_searchTimer);
+  if (!OUTPUT_SEARCH) {
+    _serverResults = null;
+    renderOutputsPane((STATE && STATE.outputs) || []);
+    return;
+  }
+  _searchTimer = setTimeout(async () => {
+    try {
+      const res = await fetch("/api/outputs/search?q=" + encodeURIComponent(OUTPUT_SEARCH));
+      const data = await res.json();
+      _serverResults = data.results || [];
+      renderOutputsPane(_serverResults);
+    } catch (_) { /* keep client-side placeholder on error */ }
+  }, 220);
 }
 function clearOutputSearch() {
   const el = document.getElementById("outSearch");
@@ -4877,7 +4892,8 @@ function clearOutputSearch() {
 }
 function filteredOutputs(outs) {
   if (!OUTPUT_SEARCH) return outs;
-  const toks = OUTPUT_SEARCH.split(/\s+/).filter(Boolean);
+  const q = OUTPUT_SEARCH.toLowerCase();
+  const toks = q.split(/\s+/).filter(Boolean);
   return outs.filter(o => {
     const hay = ((o.title || "") + " " + (o.body || "") + " " + (o.topic || "") + " " + (o.source_cell || "") + " " + (o.output_id || "")).toLowerCase();
     return toks.every(tk => hay.includes(tk));
@@ -4885,11 +4901,27 @@ function filteredOutputs(outs) {
 }
 function renderOutputsPane(outs) {
   const L = t();
-  const filtered = filteredOutputs(outs || []);
+  let list = outs || [];
+  let total = list.length;
+  let fromServer = false;
+  if (OUTPUT_SEARCH) {
+    if (_serverResults !== null) {
+      list = _serverResults;
+      total = _serverResults.length;
+      fromServer = true;
+    } else {
+      list = filteredOutputs(list);
+      total = (STATE && STATE.outputs) ? STATE.outputs.length : total;
+    }
+  }
   const countEl = document.getElementById("outCount");
-  if (countEl) countEl.textContent = OUTPUT_SEARCH ? L.outCount(filtered.length) + ` / 共 ${(outs || []).length}` : L.outCount((outs || []).length);
+  if (countEl) {
+    countEl.textContent = OUTPUT_SEARCH
+      ? L.outCount(list.length) + (fromServer ? "（历史检索）" : ` / 共 ${total}`)
+      : L.outCount(total);
+  }
   const pane = document.getElementById("outputsPane");
-  if (pane) pane.innerHTML = renderOutputsHtml(filtered, 0);
+  if (pane) pane.innerHTML = renderOutputsHtml(list, 0);
 }
 function renderOutputsHtml(outs, limit) {
   const L = t();

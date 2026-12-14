@@ -1493,6 +1493,29 @@ class ColonyController:
             self._broadcast_state()
         return {"ok": ok, "output_id": output_id, "score": score, "affected": affected}
 
+    def search_outputs(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Full-history keyword search so users can locate OLD outputs for feedback."""
+        outs = self.runtime.store.search_outputs(query, limit=limit)
+        fb_by_output: dict[str, list[dict[str, Any]]] = {}
+        for row in self.runtime.store.recent_feedback(limit=200):
+            fb_by_output.setdefault(row["output_id"], []).append(
+                {"score": row["score"], "note": row["note"], "ts": row["ts"]}
+            )
+        return [
+            {
+                "output_id": o.output_id,
+                "trace_id": o.trace_id,
+                "source_cell": o.source_cell,
+                "topic": o.topic,
+                "title": o.title,
+                "body": o.body,
+                "severity": o.severity,
+                "ts": o.ts,
+                "feedback": fb_by_output.get(o.output_id, []),
+            }
+            for o in outs
+        ]
+
     def set_control(
         self,
         running: bool | None = None,
@@ -1965,6 +1988,17 @@ def create_web_server(
 
             if path == "/api/state":
                 self._send_json(200, controller.get_state())
+                return
+
+            if path == "/api/outputs/search":
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                query = str((qs.get("q") or [""])[0]).strip()
+                if not query:
+                    self._send_json(200, {"query": "", "results": []})
+                    return
+                results = controller.search_outputs(query)
+                self._send_json(200, {"query": query, "results": results})
                 return
 
             if path == "/api/sources":

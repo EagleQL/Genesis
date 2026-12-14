@@ -795,20 +795,42 @@ class StateStore:
             rows = self.conn.execute(
                 "SELECT * FROM outputs ORDER BY ts DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [
-            UserOutput(
-                output_id=r["output_id"],
-                trace_id=r["trace_id"],
-                source_cell=r["source_cell"],
-                topic=r["topic"],
-                title=r["title"],
-                body=r["body"],
-                severity=r["severity"],
-                payload=json.loads(r["payload"]),
-                ts=r["ts"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_output(r) for r in rows]
+
+    def search_outputs(self, query: str, limit: int = 50) -> list[UserOutput]:
+        """Full-history keyword search over title/body/topic/source_cell/output_id
+        (multi-keyword, space-separated, AND semantics) so users can find OLD outputs
+        for +1/-1 feedback even beyond the newest-30 panel window."""
+        toks = [t for t in (query or "").split() if t]
+        if not toks:
+            return []
+        like_clause = "(title LIKE ? OR body LIKE ? OR topic LIKE ? OR source_cell LIKE ? OR output_id LIKE ?)"
+        sql = (
+            "SELECT * FROM outputs WHERE "
+            + " AND ".join(like_clause for _ in toks)
+            + " ORDER BY ts DESC LIMIT ?"
+        )
+        params: list[Any] = []
+        for t in toks:
+            like = f"%{t}%"
+            params.extend([like, like, like, like, like])
+        params.append(int(limit))
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        return [self._row_to_output(r) for r in rows]
+
+    def _row_to_output(self, r: sqlite3.Row) -> UserOutput:
+        return UserOutput(
+            output_id=r["output_id"],
+            trace_id=r["trace_id"],
+            source_cell=r["source_cell"],
+            topic=r["topic"],
+            title=r["title"],
+            body=r["body"],
+            severity=r["severity"],
+            payload=json.loads(r["payload"]),
+            ts=r["ts"],
+        )
 
     def record_feedback(self, output_id: str, score: int, note: str = "") -> None:
         with self._lock:
