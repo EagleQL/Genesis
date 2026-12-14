@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 import uuid
 from typing import Any, Callable
@@ -349,8 +350,16 @@ class VerificationAndPrivilegeEngine:
                 "User-Agent": "Zaowu-Genesis-Verifier/1.0",
             },
         )
-        with urllib.request.urlopen(req, timeout=25.0) as resp:
-            return int(getattr(resp, "status", 200)), resp.read(32768).decode("utf-8", errors="replace")
+        try:
+            with urllib.request.urlopen(req, timeout=25.0) as resp:
+                return int(getattr(resp, "status", 200)), resp.read(32768).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read(4096).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            return int(exc.code), err_body
 
     def _call_tracker_llm(self, prompt_hypothesis: str, context: str, organism_name: str, age_years: float) -> tuple[dict[str, Any] | None, str]:
         url = self.get_tracker_llm_url()
@@ -392,13 +401,21 @@ class VerificationAndPrivilegeEngine:
 
     def _call_gemini_judge(self, prompt: str) -> tuple[dict[str, Any] | None, int, float, str]:
         if self.missions is not None and hasattr(self.missions, "_call_gemini_exocortex"):
-            res = self.missions._call_gemini_exocortex(prompt)
+            try:
+                res = self.missions._call_gemini_exocortex(prompt)
+            except Exception as exc:
+                return None, 0, 0.0, f"gemini_error:{type(exc).__name__}"
             if res is not None:
-                txt, tok, cost = res
-                parsed = _parse_json_obj(txt)
+                if len(res) == 2:
+                    txt, usage = res
+                    tok = int(getattr(usage, "total_tokens", 0) or 0)
+                    cost = float(getattr(usage, "cost_usd", 0.0) or 0.0)
+                else:
+                    txt, tok, cost = res[0], int(res[1] or 0), float(res[2] or 0.0)
+                parsed = _parse_json_obj(str(txt))
                 if parsed is not None:
                     return parsed, tok, cost, "ok"
-                return {"raw_text": txt[:600]}, tok, cost, "ok"
+                return {"raw_text": str(txt)[:600]}, tok, cost, "ok"
         return None, 0, 0.0, "gemini_unavailable"
 
     @staticmethod

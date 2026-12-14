@@ -142,6 +142,24 @@ class ExclusiveAtomsVerificationTests(unittest.TestCase):
                 )["growth"]["completed_years"]
                 self.assertGreaterEqual(after_age, before_age)
 
+                # Verify SQLite WAL mode & composite index usage via EXPLAIN QUERY PLAN!
+                jm = rt.store.conn.execute("PRAGMA journal_mode").fetchone()[0]
+                self.assertEqual(str(jm).lower(), "wal")
+                plan_sig = " ".join(
+                    str(r["detail"])
+                    for r in rt.store.conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT * FROM signals WHERE topic = 'env.p' ORDER BY ts DESC LIMIT 10"
+                    ).fetchall()
+                )
+                self.assertIn("USING INDEX idx_signals_topic_ts", plan_sig)
+                plan_out = " ".join(
+                    str(r["detail"])
+                    for r in rt.store.conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT 1 FROM outputs WHERE topic = 'user.digest' AND title = 'x' AND ts >= 0 LIMIT 1"
+                    ).fetchall()
+                )
+                self.assertIn("USING COVERING INDEX idx_outputs_topic_title_ts", plan_out)
+
                 st = rt.store.db_stats()
                 self.assertLessEqual(st["table_counts"]["signals"], 5)
                 self.assertLessEqual(st["table_counts"]["consumed_resources"], 6)

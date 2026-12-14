@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
@@ -142,7 +143,7 @@ class AutopoieticSensorySystem(BaseSensor):
         self.enabled = enabled
         self.timeout = timeout
         self._fetcher = fetcher or self._default_http_get
-        self._seen: set[str] = set()
+        self._seen: OrderedDict[str, None] = OrderedDict()
         self.emitted_total: int = 0
         self.last_batch_count: int = 0
         self.last_poll_ts: float = 0.0
@@ -259,19 +260,22 @@ class AutopoieticSensorySystem(BaseSensor):
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return resp.read(512 * 1024)
 
+    def _remember_seen(self, dedup_key: str) -> None:
+        self._seen[dedup_key] = None
+        while len(self._seen) > 5000:
+            self._seen.popitem(last=False)
+
     def _is_new(self, organ_id: str, dedup_key: str) -> bool:
         # Exclusive One-Shot World Law: deduplicate GLOBALLY across ALL organs by resource identity!
         if dedup_key in self._seen:
             return False
         if self.runtime.store.has_seen_entry(self.sensor_id, dedup_key):
-            self._seen.add(dedup_key)
+            self._remember_seen(dedup_key)
             return False
         if self.runtime.store.is_resource_consumed(dedup_key):
-            self._seen.add(dedup_key)
+            self._remember_seen(dedup_key)
             return False
-        self._seen.add(dedup_key)
-        if len(self._seen) > 5000:
-            self._seen = set(list(self._seen)[-2500:])
+        self._remember_seen(dedup_key)
         self.runtime.store.mark_seen_entry(self.sensor_id, dedup_key)
         return True
 

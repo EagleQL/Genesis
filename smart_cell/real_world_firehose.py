@@ -7,6 +7,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -41,7 +42,7 @@ class RealWorldFirehoseSensor(BaseSensor):
         self.enabled = enabled
         self.timeout = timeout
         self.per_stream_cap = max(2, min(20, int(per_stream_cap)))
-        self._seen: set[str] = set()
+        self._seen: OrderedDict[str, None] = OrderedDict()
         self.emitted_total: int = 0
         self.last_poll_ts: float = 0.0
         self.last_batch_count: int = 0
@@ -86,11 +87,13 @@ class RealWorldFirehoseSensor(BaseSensor):
         if dedup_key in self._seen:
             return False
         if self.store is not None and self.store.has_seen_entry(self.sensor_id, dedup_key):
-            self._seen.add(dedup_key)
+            self._seen[dedup_key] = None
+            while len(self._seen) > 4000:
+                self._seen.popitem(last=False)
             return False
-        self._seen.add(dedup_key)
-        if len(self._seen) > 4000:
-            self._seen = set(list(self._seen)[-2000:])
+        self._seen[dedup_key] = None
+        while len(self._seen) > 4000:
+            self._seen.popitem(last=False)
         if self.store is not None:
             self.store.mark_seen_entry(self.sensor_id, dedup_key)
         return True

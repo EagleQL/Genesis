@@ -2384,8 +2384,17 @@ def create_web_server(
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
 
-            if path.startswith("/api/webhook/"):
-                subtopic = urllib.parse.unquote(path[len("/api/webhook/") :])
+            if path == "/api/webhook" or path.startswith("/api/webhook/"):
+                if path.startswith("/api/webhook/"):
+                    subtopic = urllib.parse.unquote(path[len("/api/webhook/") :])
+                else:
+                    raw_topic = str(body.get("topic") or body.get("subtopic") or "event").strip()
+                    if raw_topic.startswith("env.webhook."):
+                        subtopic = raw_topic[len("env.webhook.") :]
+                    elif raw_topic.startswith("env."):
+                        subtopic = raw_topic[len("env.") :]
+                    else:
+                        subtopic = raw_topic
                 try:
                     res = controller.push_webhook(subtopic, body)
                 except RuntimeError as exc:

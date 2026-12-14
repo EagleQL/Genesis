@@ -75,7 +75,9 @@ WORK_DISCOVERY_EGGLOG = """
 
 
 def _esc(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:120]
+    # Strip ASCII control characters, quotes, and backslashes safely for egglog S-expression literals
+    cleaned = "".join(ch if (ord(ch) >= 32 and ch not in ('"', "\\", "(", ")")) else " " for ch in str(s or ""))
+    return " ".join(cleaned.split())[:120]
 
 
 class AutonomousWorkEngine:
@@ -322,10 +324,13 @@ class AutonomousWorkEngine:
                 "用简洁中文输出 3 条【下一小时最值得主人立刻做的具体行动建议】（每条不超过45字，直接给干货，不要客套）：\n\n"
                 + raw_report[:2400]
             )
-            res = self.missions._call_gemini_exocortex(prompt)
+            try:
+                res = self.missions._call_gemini_exocortex(prompt)
+            except Exception:
+                res = None
             if res is not None:
-                llm_exec_note, _tok, _cost = res
-                used_llm = True
+                llm_exec_note = str(res[0])
+                used_llm = bool(llm_exec_note.strip())
 
         if llm_exec_note:
             raw_report += "\n\n## 六、下一小时可执行行动建议（外脑精炼）\n" + llm_exec_note.strip() + "\n"
@@ -391,9 +396,16 @@ class AutonomousWorkEngine:
                     force=True,
                     custom_note="\n".join(compact_lines)[:900],
                 )
-                webhook_result = {"sent": bool(wh.get("ok")), "status": wh.get("http_status"), "summary": wh.get("summary", "")}
+                if isinstance(wh, dict):
+                    webhook_result = {
+                        "sent": bool(wh.get("ok")),
+                        "status": wh.get("http_status"),
+                        "summary": str(wh.get("summary") or wh.get("error") or "")[:240],
+                    }
+                else:
+                    webhook_result = {"sent": False, "error": f"malformed_webhook_response:{type(wh).__name__}"}
             except Exception as exc:
-                webhook_result = {"sent": False, "error": str(exc)}
+                webhook_result = {"sent": False, "error": f"{type(exc).__name__}:{str(exc)[:180]}"}
 
         # 4) Darwinian reward to the organisms that discovered & contributed to this real deliverable!
         proposer_ids = list({op["proposer_org_id"] for op in opps}) or ["org_prime"]

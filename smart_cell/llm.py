@@ -209,8 +209,23 @@ class OpenAICompatBrain(BaseBrain):
         )
         t0 = time.monotonic()
         self.last_usage = None
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            self.last_usage = TokenUsage(
+                driver=self.driver_name,
+                model=self.model,
+                latency_ms=latency_ms,
+                status=f"http_{exc.code}",
+            )
+            err_body = ""
+            try:
+                err_body = exc.read(512).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            raise RuntimeError(f"openai_http_{exc.code}: {err_body}") from None
         latency_ms = int((time.monotonic() - t0) * 1000)
         usage = data.get("usage") or {}
         in_tok = int(usage.get("prompt_tokens", 0))
@@ -225,7 +240,13 @@ class OpenAICompatBrain(BaseBrain):
             cost_usd=estimate_cost_usd(self.driver_name, self.model, in_tok, out_tok),
             latency_ms=latency_ms,
         )
-        content = data["choices"][0]["message"]["content"]
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("openai_empty_choices")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") if isinstance(msg, dict) else ""
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("openai_empty_content")
         return _parse_actions(_extract_json(content))
 
 
@@ -384,8 +405,23 @@ class AnthropicBrain(BaseBrain):
         )
         t0 = time.monotonic()
         self.last_usage = None
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            self.last_usage = TokenUsage(
+                driver=self.driver_name,
+                model=self.model,
+                latency_ms=latency_ms,
+                status=f"http_{exc.code}",
+            )
+            err_body = ""
+            try:
+                err_body = exc.read(512).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            raise RuntimeError(f"anthropic_http_{exc.code}: {err_body}") from None
         latency_ms = int((time.monotonic() - t0) * 1000)
         usage = data.get("usage") or {}
         in_tok = int(usage.get("input_tokens", 0))

@@ -371,9 +371,36 @@ class StateStore:
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
+            # High-throughput concurrent SQLite tuning: WAL mode + NORMAL sync + 16MB page cache
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.execute("PRAGMA temp_store=MEMORY")
+            self.conn.execute("PRAGMA cache_size=-16000")
             self.conn.executescript(SCHEMA)
             self._migrate_schema()
+            self._ensure_perf_indexes()
             self.conn.commit()
+
+    def _ensure_perf_indexes(self) -> None:
+        """Create composite & covering indexes for every hot query and pruning path."""
+        idx_stmts = (
+            "CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_signals_topic_ts ON signals(topic, ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_signals_trace_depth ON signals(trace_id, depth, ts)",
+            "CREATE INDEX IF NOT EXISTS idx_cells_status_updated ON cells(status, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_cells_org_status ON cells(organism_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_outputs_ts ON outputs(ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_outputs_topic_title_ts ON outputs(topic, title, ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_seen_entries_ts ON seen_entries(seen_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_lineage_ts ON lineage(ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_lineage_status_op_id ON lineage(status, op, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_sensory_status_updated ON sensory_organs(status, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_org_events_ts_desc ON organism_events(ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_energy_ledger_cell_ts ON energy_ledger(cell_id, ts DESC)",
+        )
+        for sql in idx_stmts:
+            self.conn.execute(sql)
 
     def _migrate_schema(self) -> None:
         cols = {
@@ -1334,23 +1361,36 @@ class StateStore:
                     (str(new_off), time.time()),
                 )
 
-            queries = [
-                ("signals", "DELETE FROM signals WHERE rowid NOT IN (SELECT rowid FROM signals ORDER BY ts DESC LIMIT ?)", (max_signals,)),
-                ("energy_ledger", "DELETE FROM energy_ledger WHERE id NOT IN (SELECT id FROM energy_ledger ORDER BY id DESC LIMIT ?)", (max_ledger,)),
-                ("outputs", "DELETE FROM outputs WHERE rowid NOT IN (SELECT rowid FROM outputs ORDER BY ts DESC LIMIT ?)", (max_outputs,)),
-                ("seen_entries", "DELETE FROM seen_entries WHERE rowid NOT IN (SELECT rowid FROM seen_entries ORDER BY seen_at DESC LIMIT ?)", (max_seen_entries,)),
-                ("foraging_events", "DELETE FROM foraging_events WHERE id NOT IN (SELECT id FROM foraging_events ORDER BY id DESC LIMIT 400)", ()),
-                ("organism_explorations", "DELETE FROM organism_explorations WHERE id NOT IN (SELECT id FROM organism_explorations ORDER BY id DESC LIMIT 300)", ()),
-                ("organism_events", "DELETE FROM organism_events WHERE id NOT IN (SELECT id FROM organism_events ORDER BY id DESC LIMIT ?)", (max_events,)),
-                ("lineage", "DELETE FROM lineage WHERE id NOT IN (SELECT id FROM lineage ORDER BY id DESC LIMIT ?)", (max_lineage,)),
-                ("consumed_resources", "DELETE FROM consumed_resources WHERE rowid NOT IN (SELECT rowid FROM consumed_resources ORDER BY consumed_at DESC LIMIT ?)", (max_consumed,)),
-                ("atrophied_organs", "DELETE FROM sensory_organs WHERE status = 'atrophied' AND organ_id NOT IN (SELECT organ_id FROM sensory_organs WHERE status = 'atrophied' ORDER BY updated_at DESC LIMIT ?)", (max_atrophied_organs,)),
-                ("dead_cells", "DELETE FROM cells WHERE status != 'alive' AND cell_id NOT IN (SELECT cell_id FROM cells WHERE status != 'alive' ORDER BY updated_at DESC LIMIT ?)", (max_dead_cells,)),
-                ("verification_runs", "DELETE FROM verification_runs WHERE rowid NOT IN (SELECT rowid FROM verification_runs ORDER BY ts DESC LIMIT ?)", (max_verifications,)),
-            ]
-            for name, sql, params in queries:
-                cur = self.conn.execute(sql, params)
-                removed[name] = max(0, cur.rowcount)
+            # Fast O(log N) indexed cutoff deletes instead of O(N log N) NOT IN full-table scans
+            def _prune_cutoff(
+                table: str,
+                order_col: str,
+                keep: int,
+                where_clause: str = "",
+            ) -> int:
+                where_sql = f"WHERE {where_clause}" if where_clause else ""
+                row = self.conn.execute(
+                    f"SELECT {order_col} AS cut FROM {table} {where_sql} ORDER BY {order_col} DESC LIMIT 1 OFFSET ?",
+                    (max(0, int(keep)),),
+                ).fetchone()
+                if row is None or row["cut"] is None:
+                    return 0
+                cond = f"{where_clause} AND {order_col} <= ?" if where_clause else f"{order_col} <= ?"
+                cur = self.conn.execute(f"DELETE FROM {table} WHERE {cond}", (row["cut"],))
+                return max(0, cur.rowcount)
+
+            removed["signals"] = _prune_cutoff("signals", "ts", max_signals)
+            removed["energy_ledger"] = _prune_cutoff("energy_ledger", "id", max_ledger)
+            removed["outputs"] = _prune_cutoff("outputs", "ts", max_outputs)
+            removed["seen_entries"] = _prune_cutoff("seen_entries", "seen_at", max_seen_entries)
+            removed["foraging_events"] = _prune_cutoff("foraging_events", "id", 400)
+            removed["organism_explorations"] = _prune_cutoff("organism_explorations", "id", 300)
+            removed["organism_events"] = _prune_cutoff("organism_events", "id", max_events)
+            removed["lineage"] = _prune_cutoff("lineage", "id", max_lineage)
+            removed["consumed_resources"] = _prune_cutoff("consumed_resources", "consumed_at", max_consumed)
+            removed["atrophied_organs"] = _prune_cutoff("sensory_organs", "updated_at", max_atrophied_organs, "status = 'atrophied'")
+            removed["dead_cells"] = _prune_cutoff("cells", "updated_at", max_dead_cells, "status != 'alive'")
+            removed["verification_runs"] = _prune_cutoff("verification_runs", "ts", max_verifications)
             self.conn.commit()
             if vacuum:
                 try:

@@ -101,6 +101,95 @@ class WorkEngineAndHostObserverTests(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_edge_cases_symlinks_oversized_binary_and_abnormal_webhook_or_io(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            dl = Path(tmp) / "downloads"
+            outside = Path(tmp) / "outside_secret_dir"
+            proj = ws / 'weird"proj\\name'
+            proj.mkdir(parents=True)
+            dl.mkdir(parents=True)
+            outside.mkdir(parents=True)
+            (outside / "private.txt").write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
+
+            # 1) Broken symlink, outside-escaping symlink, and self-referencing directory loop symlink!
+            (proj / "broken_link.py").symlink_to(Path(tmp) / "does_not_exist.py")
+            (proj / "escape_link.md").symlink_to(outside / "private.txt")
+            (proj / "loop_dir").symlink_to(proj)
+            (dl / "escape_dl.pdf").symlink_to(outside / "private.txt")
+            (dl / "broken_dl.zip").symlink_to(Path(tmp) / "missing.zip")
+
+            # 2) Oversized file (>64KB) + binary NUL-byte file disguised as .py + weird filename with quotes/parens
+            (proj / "README.md").write_text("A" * (90 * 1024), encoding="utf-8")
+            (proj / "fake_binary.py").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00# TODO: should never be read\n")
+            (proj / "real.py").write_text("# TODO: verify edge case resilience\n", encoding="utf-8")
+            (dl / 'doc"with(parens)\\and.pdf').write_bytes(b"%PDF-1.4")
+
+            # 3) Empty git repo with 0 commits (HEAD does not exist yet!)
+            empty_git = ws / "empty-git-repo"
+            empty_git.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=empty_git, check=True)
+
+            ws_sensor = HostWorkspaceSensor(ws, min_poll_interval_s=0.0)
+            dl_sensor = HostDownloadsSensor(dl, min_poll_interval_s=0.0)
+            ws_snap = ws_sensor.scan_snapshot()
+            dl_snap = dl_sensor.scan_snapshot()
+
+            # Symlinks & binary files skipped safely, real TODO captured, no crash on empty git repo!
+            ws_files = [f["rel_path"] for f in ws_snap["recent_files"]]
+            self.assertNotIn("broken_link.py", ws_files)
+            self.assertNotIn("escape_link.md", ws_files)
+            self.assertIn("real.py", ws_files)
+            todo_texts = [t["text"] for t in ws_snap["todos"]]
+            self.assertTrue(any("edge case resilience" in t for t in todo_texts))
+            self.assertFalse(any("should never be read" in t for t in todo_texts))
+            dl_names = [it["name"] for it in dl_snap["recent_items"]]
+            self.assertNotIn("escape_dl.pdf", dl_names)
+            self.assertNotIn("broken_dl.zip", dl_names)
+            self.assertIn('doc"with(parens)\\and.pdf', dl_names)
+
+            # 4) Abnormal webhook responses (exception / HTTP 502 / malformed non-dict) + unwritable host output path!
+            class _FailingAgency:
+                def __init__(self, mode: str, ws_dir: Path) -> None:
+                    self.mode = mode
+                    self.workspace_dir = ws_dir
+
+                def has_permission(self, key: str) -> bool:
+                    return key == "external_webhook_post"
+
+                def execute_action(self, **kwargs):
+                    if self.mode == "timeout":
+                        raise TimeoutError("webhook gateway timed out")
+                    if self.mode == "http502":
+                        return {"ok": False, "http_status": 502, "summary": "Bad Gateway"}
+                    return "unexpected_non_dict"
+
+            state_dir = Path(tmp) / "state"
+            rt = CellRuntime(state_dir)
+            try:
+                # Point host_output_dir at a REGULAR FILE so mkdir/write fails with OSError!
+                bad_out_path = Path(tmp) / "not_a_dir"
+                bad_out_path.write_text("blocker", encoding="utf-8")
+
+                for mode in ("timeout", "http502", "malformed"):
+                    eng = AutonomousWorkEngine(
+                        rt,
+                        workspace_sensor=ws_sensor,
+                        downloads_sensor=dl_sensor,
+                        agency=_FailingAgency(mode, state_dir / "org_ws"),
+                        host_output_dir=bad_out_path,
+                    )
+                    res = eng.produce_hourly_deliverable(
+                        allow_llm_polish=False, push_webhook=True, write_host_file=True, force=True
+                    )
+                    self.assertTrue(res["ok"], f"mode={mode}: {res}")
+                    d = res["deliverable"]
+                    self.assertFalse(d["webhook"]["sent"])
+                    self.assertTrue(d["host_file"].startswith("write_error:"))
+                    self.assertTrue(d["sandbox_file"].startswith("notes/hourly_work_"))
+            finally:
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()

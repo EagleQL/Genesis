@@ -120,10 +120,16 @@ class ExocortexMissionEngine:
         if quota.get("degraded"):
             return None
 
-        url = (
-            f"{brain.base_url.rstrip('/')}/models/"
-            f"{brain.model}:generateContent?key={brain.api_key}"
+        model_path = (
+            brain.model if brain.model.startswith("models/") else f"models/{brain.model}"
         )
+        url = f"{brain.base_url.rstrip('/')}/v1beta/{model_path}:generateContent"
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.3,
+            "maxOutputTokens": 1200,
+        }
+        if getattr(brain, "thinking_budget", 256) > 0:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": min(256, int(brain.thinking_budget))}
         body = {
             "systemInstruction": {
                 "parts": [
@@ -137,31 +143,63 @@ class ExocortexMissionEngine:
                 ]
             },
             "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
-            "generationConfig": {
-                "temperature": 0.3,
-                "maxOutputTokens": 1200,
-                "thinkingConfig": {"thinkingBudget": 256},
-            },
+            "generationConfig": gen_cfg,
         }
-        t0 = time.monotonic()
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
+
+        def _send(payload_obj: dict[str, Any]) -> dict[str, Any]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload_obj, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": brain.api_key,
+                },
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=25.0) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode("utf-8"))
+
+        t0 = time.monotonic()
+        try:
+            raw = _send(body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and "thinkingConfig" in gen_cfg:
+                gen_cfg.pop("thinkingConfig", None)
+                try:
+                    raw = _send(body)
+                except urllib.error.HTTPError as exc2:
+                    exc = exc2
+                except Exception:
+                    return None
+                else:
+                    exc = None  # type: ignore[assignment]
+            if exc is not None:
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                self.runtime.store.record_llm_usage(
+                    tick=self.stem.tick_count,
+                    driver="gemini-exocortex",
+                    model=brain.model,
+                    input_tokens=0,
+                    output_tokens=0,
+                    thinking_tokens=0,
+                    cached_tokens=0,
+                    total_tokens=0,
+                    cost_usd=0.0,
+                    latency_ms=latency_ms,
+                    status=f"http_{exc.code}",
+                )
+                return None
         except Exception:
             return None
 
         latency_ms = int((time.monotonic() - t0) * 1000)
-        parts = (
-            raw.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [])
-        )
+        candidates = raw.get("candidates") if isinstance(raw, dict) else None
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            return None
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else []
+        if not isinstance(parts, list):
+            parts = []
         text = "\n".join(
             str(p.get("text", ""))
             for p in parts
@@ -191,7 +229,19 @@ class ExocortexMissionEngine:
             latency_ms=latency_ms,
             status="ok",
         )
-        self.runtime.store.record_llm_usage(usage, tick=self.stem.tick_count)
+        self.runtime.store.record_llm_usage(
+            tick=self.stem.tick_count,
+            driver=usage.driver,
+            model=usage.model,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            thinking_tokens=usage.thinking_tokens,
+            cached_tokens=usage.cached_tokens,
+            total_tokens=usage.total_tokens,
+            cost_usd=usage.cost_usd,
+            latency_ms=usage.latency_ms,
+            status=usage.status,
+        )
         return text, usage
 
     def _select_team(

@@ -1797,8 +1797,8 @@ function switchView(view) {
     THEATER.resize();
     DRILL_STAGE.ensureLoop();
     DRILL_STAGE.resize();
-    if (STATE) THEATER.sync(STATE);
   }
+  if (STATE) renderActiveViewOnly(STATE);
   if (view === "inspector") {
     if (!SELECTED_CELL_ID && STATE && STATE.cells && STATE.cells.length) {
       const alive = STATE.cells.find(c => c.status === "alive" && c.kind === "differentiated") || STATE.cells[0];
@@ -1880,12 +1880,72 @@ function toggleLang() {
   if (AUDIT_CACHE) renderInspectorDetail(AUDIT_CACHE);
 }
 
+var SSE_RETRY_COUNT = 0;
+var SSE_NEXT_DELAY_S = 0;
+var SSE_LAST_EVENT_TS = 0;
+var SSE_ES = null;
+var SSE_RECONNECT_TIMER = null;
+var RENDER_THROTTLE_MS = 280;
+var _LAST_RENDER_MS = 0;
+var _PENDING_STATE = null;
+var _RENDER_TIMER = null;
+window.__DASHBOARD_PERF = {
+  renders: 0,
+  coalescedSkips: 0,
+  sseReconnects: 0,
+  sseStatus: "connecting",
+  activeViewOnly: true,
+};
+
 function updateSsePill() {
   const pill = document.getElementById("ssePill");
+  if (!pill) return;
   const L = t();
-  if (SSE_STATUS === "live") { pill.textContent = L.sseLive; pill.className = "pill running"; }
-  else if (SSE_STATUS === "reconnecting") { pill.textContent = L.sseReconnecting; pill.className = "pill paused"; }
-  else { pill.textContent = L.sseConnecting; pill.className = "pill"; }
+  window.__DASHBOARD_PERF.sseStatus = SSE_STATUS;
+  if (SSE_STATUS === "live") {
+    pill.textContent = L.sseLive;
+    pill.className = "pill running";
+    pill.title = LANG === "zh" ? "SSE 实时推送已连通（已暂停高频轮询）" : "SSE live stream active";
+  } else if (SSE_STATUS === "reconnecting") {
+    pill.textContent = LANG === "zh"
+      ? `实时流: 重连中 #${SSE_RETRY_COUNT} (${SSE_NEXT_DELAY_S}s·轮询兜底)`
+      : `SSE: retry #${SSE_RETRY_COUNT} (${SSE_NEXT_DELAY_S}s · polling)`;
+    pill.className = "pill paused";
+    pill.title = LANG === "zh" ? "实时流断开，已自动启用指数退避重连与5秒轮询兜底" : "SSE disconnected; backoff reconnect + 5s polling fallback active";
+  } else {
+    pill.textContent = L.sseConnecting;
+    pill.className = "pill";
+  }
+}
+
+function scheduleRender(s, immediate) {
+  STATE = s;
+  if (immediate) {
+    if (_RENDER_TIMER) { clearTimeout(_RENDER_TIMER); _RENDER_TIMER = null; }
+    _PENDING_STATE = null;
+    _LAST_RENDER_MS = performance.now();
+    render(s);
+    return;
+  }
+  const now = performance.now();
+  const wait = RENDER_THROTTLE_MS - (now - _LAST_RENDER_MS);
+  if (wait <= 0 && !_RENDER_TIMER) {
+    _LAST_RENDER_MS = now;
+    requestAnimationFrame(() => { if (STATE) render(STATE); });
+    return;
+  }
+  // Coalesce burst SSE pushes into a single frame render
+  if (_PENDING_STATE) window.__DASHBOARD_PERF.coalescedSkips += 1;
+  _PENDING_STATE = s;
+  if (!_RENDER_TIMER) {
+    _RENDER_TIMER = setTimeout(() => {
+      _RENDER_TIMER = null;
+      const latest = _PENDING_STATE || STATE;
+      _PENDING_STATE = null;
+      _LAST_RENDER_MS = performance.now();
+      if (latest) requestAnimationFrame(() => render(latest));
+    }, Math.max(40, wait));
+  }
 }
 
 function toast(msg) {
@@ -1910,8 +1970,10 @@ async function apiPost(path, body) {
 }
 
 async function fetchState() {
-  const res = await fetch("/api/state");
-  if (res.ok) render(await res.json());
+  try {
+    const res = await fetch("/api/state");
+    if (res.ok) scheduleRender(await res.json(), true);
+  } catch (_) {}
 }
 
 async function toggleRun() {
@@ -4832,6 +4894,8 @@ function render(s) {
     repEl.textContent = "";
   }
 
+  window.__DASHBOARD_PERF.renders += 1;
+  // Lightweight global topbar / sidebar badges always update
   renderUsage(s.usage || null);
   renderQuota(s.quota || null);
   if (s.stimulus) {
@@ -4839,67 +4903,95 @@ function render(s) {
     if (sel && document.activeElement !== sel) sel.value = s.stimulus.intensity || "off";
   }
   renderTurbo(s.turbo || null);
-  renderExplorer(s.explorer || null);
-  renderForaging(s.foraging || null);
-  renderLifecycle(s.lifecycle || null);
   syncGlobalOrgSelector(s.organisms || []);
-  renderOrganismMind(s.organism || null);
-  renderHumanMirror(s.human_mirror || null);
-  renderOrganismsDrilldown(s.organisms || [], s.speciation || null);
-  renderMacroEcology(s.organisms || [], s.macro_ecology || null, s.speciation || null, s.biosphere || null, s.codex && s.codex.pyramid, s.atoms || null, s.verification || null, s.exclusive_consumption || null, s.db_stats || null, s.symbolic || null);
-  renderCodexAndChronicle(s.codex || null, s.organisms || []);
-  renderMissions(s.missions || [], s.organisms || [], s.macro_ecology && s.macro_ecology.season);
-  renderWorkEngine(s.work_engine || null);
-  renderAgency(s.agency || null);
-  THEATER.sync(s);
-  renderSources(s.sources || []);
-  renderSensoryOrgans(s.sensory || null);
-  renderTopology(s.topology || {});
-  renderEcology(s.ecology || null);
-  renderCapabilities(s.capabilities || null);
-  renderInspectorList(s);
+  // Only re-render heavy DOM/SVG for the currently active view (eliminates hidden-tab DOM churn!)
+  renderActiveViewOnly(s);
+  _renderBadgesAndActiveTables(s);
+}
 
+function renderActiveViewOnly(s) {
+  const v = ACTIVE_VIEW;
+  if (v === "theater") {
+    renderOrganismMind(s.organism || null);
+    renderHumanMirror(s.human_mirror || null);
+    renderOrganismsDrilldown(s.organisms || [], s.speciation || null);
+    THEATER.sync(s);
+  } else if (v === "ecology") {
+    renderMacroEcology(s.organisms || [], s.macro_ecology || null, s.speciation || null, s.biosphere || null, s.codex && s.codex.pyramid, s.atoms || null, s.verification || null, s.exclusive_consumption || null, s.db_stats || null, s.symbolic || null);
+  } else if (v === "chronicle") {
+    renderCodexAndChronicle(s.codex || null, s.organisms || []);
+  } else if (v === "missions") {
+    renderMissions(s.missions || [], s.organisms || [], s.macro_ecology && s.macro_ecology.season);
+    renderWorkEngine(s.work_engine || null);
+  } else if (v === "agency") {
+    renderAgency(s.agency || null);
+  } else if (v === "foraging") {
+    renderExplorer(s.explorer || null);
+    renderForaging(s.foraging || null);
+  } else if (v === "lifecycle") {
+    renderLifecycle(s.lifecycle || null);
+  } else if (v === "sources") {
+    renderSources(s.sources || []);
+    renderSensoryOrgans(s.sensory || null);
+  } else if (v === "capabilities") {
+    renderCapabilities(s.capabilities || null);
+  } else if (v === "inspector") {
+    renderInspectorList(s);
+  } else if (v === "overview") {
+    renderTopology(s.topology || {});
+    renderEcology(s.ecology || null);
+  } else if (v === "logs") {
+    renderEcology(s.ecology || null);
+    _renderBadgesAndActiveTables(s);
+  } else if (v === "outputs") {
+    _renderBadgesAndActiveTables(s);
+  }
+}
+
+function _renderBadgesAndActiveTables(s) {
+  const L = t();
   const scopedLogCells = GLOBAL_ORG_SCOPE === "all"
     ? (s.cells || [])
     : (s.cells || []).filter(c => (c.organism_id || "org_prime") === GLOBAL_ORG_SCOPE);
-  const sortedCells = scopedLogCells.slice().sort((a, b) => {
-    if (a.status !== b.status) return a.status === "alive" ? -1 : 1;
-    return (b.generation - a.generation) || a.name.localeCompare(b.name);
-  });
-  const aliveCount = sortedCells.filter(c => c.status === "alive").length;
-  document.getElementById("navBadgeAlive").textContent = String(aliveCount);
-  document.getElementById("navBadgeCells").textContent = String(sortedCells.length);
-  document.getElementById("navBadgeLogs").textContent = String((s.lineage || []).length);
-  document.getElementById("cellCounts").textContent = L.cellCounts(aliveCount, sortedCells.length);
-  document.getElementById("cellsBody").innerHTML = sortedCells.map(c => {
-    const pct = Math.max(0, Math.min(100, (Number(c.energy) / 20.0) * 100));
-    const cls = c.energy <= 4 ? "low" : (c.energy <= 8 ? "mid" : "");
-    const stLabel = c.status === "alive" ? L.statusAlive : L.statusApoptosed;
-    return `<tr>
-      <td><div class="mono" style="font-weight:600">${esc(c.name)}</div><div class="muted" style="font-size:11px">${esc(c.cell_id)}</div></td>
-      <td class="status-${esc(c.status)}">${esc(stLabel)}</td>
-      <td class="mono">${c.generation}</td>
-      <td class="mono"><span class="bar-wrap"><span class="bar-fill ${cls}" style="width:${pct}%"></span></span>${Number(c.energy).toFixed(2)}</td>
-      <td class="mono">${Number(c.metabolic_rate || 0).toFixed(2)}</td>
-      <td class="mono">${fmtTok(c.spawn_tokens || 0)}</td>
-      <td class="mono">${c.invocations}/${c.error_count}</td>
-      <td class="mono">+${c.positive_feedback}/-${c.negative_feedback}</td>
-      <td class="mono" style="font-size:11px">${esc((c.subscribes||[]).join(","))} -> ${esc((c.emits||[]).join(","))}</td>
-      <td><button onclick="inspectCell('${esc(c.cell_id)}')">${esc(L.btnInspect)}</button></td>
-    </tr>`;
-  }).join("");
-
+  const aliveCount = scopedLogCells.filter(c => c.status === "alive").length;
   const outs = s.outputs || [];
+  document.getElementById("navBadgeAlive").textContent = String(aliveCount);
+  document.getElementById("navBadgeCells").textContent = String(scopedLogCells.length);
+  document.getElementById("navBadgeLogs").textContent = String((s.lineage || []).length);
   document.getElementById("navBadgeOuts").textContent = String(outs.length);
-  document.getElementById("outCount").textContent = L.outCount(outs.length);
-  document.getElementById("outputsPane").innerHTML = renderOutputsHtml(outs, 0);
-  document.getElementById("overviewOutputs").innerHTML = renderOutputsHtml(outs, 3);
 
-  renderStream(s);
-
-  if (ACTIVE_VIEW === "inspector") {
-    if (!SELECTED_CELL_ID && sortedCells.length) {
-      const defCell = sortedCells.find(c => c.kind === "differentiated") || sortedCells[0];
+  if (ACTIVE_VIEW === "logs") {
+    const sortedCells = scopedLogCells.slice().sort((a, b) => {
+      if (a.status !== b.status) return a.status === "alive" ? -1 : 1;
+      return (b.generation - a.generation) || a.name.localeCompare(b.name);
+    });
+    document.getElementById("cellCounts").textContent = L.cellCounts(aliveCount, sortedCells.length);
+    document.getElementById("cellsBody").innerHTML = sortedCells.map(c => {
+      const pct = Math.max(0, Math.min(100, (Number(c.energy) / 20.0) * 100));
+      const cls = c.energy <= 4 ? "low" : (c.energy <= 8 ? "mid" : "");
+      const stLabel = c.status === "alive" ? L.statusAlive : L.statusApoptosed;
+      return `<tr>
+        <td><div class="mono" style="font-weight:600">${esc(c.name)}</div><div class="muted" style="font-size:11px">${esc(c.cell_id)}</div></td>
+        <td class="status-${esc(c.status)}">${esc(stLabel)}</td>
+        <td class="mono">${c.generation}</td>
+        <td class="mono"><span class="bar-wrap"><span class="bar-fill ${cls}" style="width:${pct}%"></span></span>${Number(c.energy).toFixed(2)}</td>
+        <td class="mono">${Number(c.metabolic_rate || 0).toFixed(2)}</td>
+        <td class="mono">${fmtTok(c.spawn_tokens || 0)}</td>
+        <td class="mono">${c.invocations}/${c.error_count}</td>
+        <td class="mono">+${c.positive_feedback}/-${c.negative_feedback}</td>
+        <td class="mono" style="font-size:11px">${esc((c.subscribes||[]).join(","))} -> ${esc((c.emits||[]).join(","))}</td>
+        <td><button onclick="inspectCell('${esc(c.cell_id)}')">${esc(L.btnInspect)}</button></td>
+      </tr>`;
+    }).join("");
+    renderStream(s);
+  } else if (ACTIVE_VIEW === "outputs") {
+    document.getElementById("outCount").textContent = L.outCount(outs.length);
+    document.getElementById("outputsPane").innerHTML = renderOutputsHtml(outs, 0);
+  } else if (ACTIVE_VIEW === "overview") {
+    document.getElementById("overviewOutputs").innerHTML = renderOutputsHtml(outs, 3);
+  } else if (ACTIVE_VIEW === "inspector") {
+    if (!SELECTED_CELL_ID && scopedLogCells.length) {
+      const defCell = scopedLogCells.find(c => c.kind === "differentiated") || scopedLogCells[0];
       SELECTED_CELL_ID = defCell.cell_id;
       renderInspectorList(s);
     }
@@ -6446,20 +6538,15 @@ async function triggerEcologyStep(mode, parentOrgId) {
 }
 
 async function injectGamePulse() {
-  try {
-    await fetch("/api/webhook", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({
-        topic: "env.game.session",
-        title: "Steam 游戏活跃脉动：正在游玩高帧率动作游戏并解锁新成就",
-        summary: "游戏与娱乐数据流注入：检验游域电波体与游戏食谱群落生态响应",
-        severity: "info",
-      }),
-    });
+  const res = await apiPost("/api/webhook/game.session", {
+    topic: "env.game.session",
+    title: "Steam 游戏活跃脉动：正在游玩高帧率动作游戏并解锁新成就",
+    summary: "游戏与娱乐数据流注入：检验游域电波体与游戏食谱群落生态响应",
+    severity: "info",
+  });
+  if (res) {
     toast("🎮 已注入真实游戏事件信号，游戏食谱生物将随之繁盛！");
-    fetchState();
-  } catch (e) { toast("Error: " + e); }
+  }
 }
 
 function renderHumanMirror(hm) {
@@ -6908,17 +6995,61 @@ function renderMissions(missions, organisms, season) {
 }
 
 function connectSSE() {
+  if (SSE_RECONNECT_TIMER) { clearTimeout(SSE_RECONNECT_TIMER); SSE_RECONNECT_TIMER = null; }
+  if (SSE_ES) { try { SSE_ES.close(); } catch (_) {} SSE_ES = null; }
   const es = new EventSource("/api/events");
-  es.onopen = () => { SSE_STATUS = "live"; updateSsePill(); };
-  es.addEventListener("state", (ev) => { try { render(JSON.parse(ev.data)); } catch (_) {} });
-  es.onerror = () => { SSE_STATUS = "reconnecting"; updateSsePill(); };
+  SSE_ES = es;
+  es.onopen = () => {
+    const wasDown = SSE_RETRY_COUNT > 0;
+    SSE_RETRY_COUNT = 0;
+    SSE_NEXT_DELAY_S = 0;
+    SSE_STATUS = "live";
+    SSE_LAST_EVENT_TS = Date.now();
+    updateSsePill();
+    if (wasDown) {
+      toast(LANG === "zh" ? "🟢 SSE 实时连接已恢复，已同步最新状态" : "SSE live connection restored");
+      fetchState();
+    }
+  };
+  es.addEventListener("state", (ev) => {
+    SSE_LAST_EVENT_TS = Date.now();
+    try { scheduleRender(JSON.parse(ev.data), false); } catch (_) {}
+  });
+  es.onerror = () => {
+    try { es.close(); } catch (_) {}
+    if (SSE_ES === es) SSE_ES = null;
+    SSE_RETRY_COUNT += 1;
+    window.__DASHBOARD_PERF.sseReconnects += 1;
+    const baseSec = Math.min(15, Math.pow(2, Math.min(4, SSE_RETRY_COUNT - 1)));
+    const jitter = Math.round(Math.random() * 600) / 1000;
+    SSE_NEXT_DELAY_S = Math.round((baseSec + jitter) * 10) / 10;
+    SSE_STATUS = "reconnecting";
+    updateSsePill();
+    if (SSE_RETRY_COUNT === 1) {
+      toast(LANG === "zh" ? "🟡 实时流连接中断，已切换轮询兜底并自动重连..." : "SSE disconnected; switching to polling fallback...");
+    }
+    SSE_RECONNECT_TIMER = setTimeout(connectSSE, Math.round(SSE_NEXT_DELAY_S * 1000));
+  };
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    if (SSE_STATUS !== "live") connectSSE();
+    fetchState();
+  }
+});
 
 applyStaticI18n();
 switchView(ACTIVE_VIEW);
 fetchState();
 connectSSE();
-setInterval(fetchState, 5000);
+// Smart adaptive poll: 5s fallback ONLY when SSE is down; gentle 30s reconciliation when SSE is healthy!
+setInterval(() => {
+  if (document.hidden) return;
+  if (SSE_STATUS !== "live" || (Date.now() - SSE_LAST_EVENT_TS) > 30000) {
+    fetchState();
+  }
+}, 5000);
 // ─── Codex & Evolution Chronicle Museum Renderer (#chronicle) ───
 var CODEX_SP_FILTER = "all";
 var CODEX_TL_FILTER = "all";

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -602,6 +603,7 @@ class OrganismAgency:
         self._http_get_fn = http_get_fn or self._default_http_get
         self._last_act_ts = 0.0
         self._last_req_ts = 0.0
+        self._lock = threading.RLock()
         self._grants: dict[str, dict[str, Any]] = {}
         self._load_grants()
 
@@ -626,22 +628,24 @@ class OrganismAgency:
                             grants[k] = v
             except (TypeError, json.JSONDecodeError):
                 pass
-        self._grants = grants
+        with self._lock:
+            self._grants = grants
 
     def _save_grants(self) -> None:
-        self.runtime.store.set_setting(
-            self.GRANTS_SETTING_KEY,
-            json.dumps(self._grants, ensure_ascii=False),
-        )
+        with self._lock:
+            snapshot = json.dumps(self._grants, ensure_ascii=False)
+        self.runtime.store.set_setting(self.GRANTS_SETTING_KEY, snapshot)
 
     def has_permission(self, permission_key: str) -> bool:
-        entry = self._grants.get(permission_key)
-        return bool(entry and entry.get("granted"))
+        with self._lock:
+            entry = self._grants.get(permission_key)
+            return bool(entry and entry.get("granted"))
 
     def get_scope(self, permission_key: str) -> dict[str, Any]:
-        entry = self._grants.get(permission_key) or {}
-        scope = entry.get("scope")
-        return dict(scope) if isinstance(scope, dict) else {}
+        with self._lock:
+            entry = self._grants.get(permission_key) or {}
+            scope = entry.get("scope")
+            return dict(scope) if isinstance(scope, dict) else {}
 
     def set_permission(
         self,
@@ -654,35 +658,37 @@ class OrganismAgency:
             raise ValueError(f"unknown_permission:{permission_key}")
         spec = PERMISSION_BY_KEY[permission_key]
         validated_scope = self._validate_scope(permission_key, scope or {})
-        self._grants[permission_key] = {
-            "granted": bool(granted),
-            "source": source,
-            "scope": {
-                "hourly_limit": spec.hourly_limit,
-                **validated_scope,
-            },
-            "updated_at": time.time(),
-        }
-        self._save_grants()
-        return self._grants[permission_key]
+        with self._lock:
+            self._grants[permission_key] = {
+                "granted": bool(granted),
+                "source": source,
+                "scope": {
+                    "hourly_limit": spec.hourly_limit,
+                    **validated_scope,
+                },
+                "updated_at": time.time(),
+            }
+            self._save_grants()
+            return dict(self._grants[permission_key])
 
     def update_permission_scope(
         self, permission_key: str, scope_patch: dict[str, Any]
     ) -> dict[str, Any]:
         if permission_key not in PERMISSION_BY_KEY:
             raise ValueError(f"unknown_permission:{permission_key}")
-        existing = self._grants.get(permission_key) or {}
-        merged = dict(existing.get("scope") or {})
-        merged.update(scope_patch or {})
-        validated = self._validate_scope(permission_key, merged)
-        self._grants[permission_key] = {
-            "granted": bool(existing.get("granted", PERMISSION_BY_KEY[permission_key].default_granted)),
-            "source": existing.get("source", "human_configured"),
-            "scope": validated,
-            "updated_at": time.time(),
-        }
-        self._save_grants()
-        return self._grants[permission_key]
+        with self._lock:
+            existing = self._grants.get(permission_key) or {}
+            merged = dict(existing.get("scope") or {})
+            merged.update(scope_patch or {})
+            validated = self._validate_scope(permission_key, merged)
+            self._grants[permission_key] = {
+                "granted": bool(existing.get("granted", PERMISSION_BY_KEY[permission_key].default_granted)),
+                "source": existing.get("source", "human_configured"),
+                "scope": validated,
+                "updated_at": time.time(),
+            }
+            self._save_grants()
+            return dict(self._grants[permission_key])
 
     def _validate_scope(
         self, permission_key: str, scope: dict[str, Any]
@@ -765,27 +771,36 @@ class OrganismAgency:
             encoded = encoded[:MAX_WORKSPACE_FILE_BYTES]
             content = encoded.decode("utf-8", errors="ignore")
 
-        # Enforce total file count cap inside workspace (prune oldest if exceeded)
-        existing_files = self._collect_workspace_paths()
-        if not target.exists() and len(existing_files) >= MAX_WORKSPACE_FILES:
-            oldest = sorted(existing_files, key=lambda p: p.stat().st_mtime)
-            for p in oldest[: len(existing_files) - MAX_WORKSPACE_FILES + 1]:
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+        with self._lock:
+            # Enforce total file count cap inside workspace (prune oldest if exceeded)
+            existing_files = self._collect_workspace_paths()
+            if not target.exists() and len(existing_files) >= MAX_WORKSPACE_FILES:
+                dated: list[tuple[float, Path]] = []
+                for p in existing_files:
+                    try:
+                        dated.append((p.stat().st_mtime, p))
+                    except OSError:
+                        continue
+                dated.sort(key=lambda item: item[0])
+                excess = len(dated) - MAX_WORKSPACE_FILES + 1
+                if excess > 0:
+                    for _mtime, p in dated[:excess]:
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
 
-        if append and target.exists():
-            cur = target.read_text(encoding="utf-8", errors="replace")
-            combined = cur + content
-            if len(combined.encode("utf-8")) > MAX_WORKSPACE_FILE_BYTES:
-                # Keep tail within cap
-                combined = combined[-16000:]
-            target.write_text(combined, encoding="utf-8")
-            written = len(content.encode("utf-8"))
-        else:
-            target.write_text(content, encoding="utf-8")
-            written = len(encoded)
+            if append and target.exists():
+                cur = target.read_text(encoding="utf-8", errors="replace")
+                combined = cur + content
+                if len(combined.encode("utf-8")) > MAX_WORKSPACE_FILE_BYTES:
+                    # Keep tail within cap
+                    combined = combined[-16000:]
+                target.write_text(combined, encoding="utf-8")
+                written = len(content.encode("utf-8"))
+            else:
+                target.write_text(content, encoding="utf-8")
+                written = len(encoded)
         rel = str(target.relative_to(self.workspace_dir))
         return rel, written
 
@@ -2131,9 +2146,11 @@ class OrganismAgency:
 
     def snapshot(self, age_years: float) -> dict[str, Any]:
         stage_lvl = _stage_level_for_age(age_years)
+        with self._lock:
+            grants_snap = {k: dict(v) for k, v in self._grants.items()}
         permissions = []
         for spec in PERMISSION_CATALOG:
-            g = self._grants.get(spec.key) or {}
+            g = grants_snap.get(spec.key) or {}
             permissions.append(
                 {
                     **spec.to_dict(),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import os
 from pathlib import Path
@@ -42,6 +43,23 @@ def is_secret_path(path: Path) -> bool:
     return False
 
 
+def _read_small_text_safe(path: Path, max_bytes: int = 48 * 1024) -> str:
+    """Safely read small UTF-8 text files; skips symlinks, oversized files, and binary NUL-byte files."""
+    try:
+        if path.is_symlink():
+            return ""
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return ""
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes)
+        if b"\x00" in raw[:4096]:
+            return ""
+        return raw.decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
 def categorize_download_file(path: Path) -> str:
     ext = path.suffix.lower()
     low_name = path.name.lower()
@@ -64,7 +82,7 @@ class HostWorkspaceSensor(BaseSensor):
         self.root_dir = Path(root_dir)
         self.min_poll_interval_s = min_poll_interval_s
         self._last_poll_ts: float = 0.0
-        self._seen_fingerprints: set[str] = set()
+        self._seen_fingerprints: OrderedDict[str, None] = OrderedDict()
         self.last_snapshot: dict[str, Any] = {}
 
     def scan_snapshot(self) -> dict[str, Any]:
@@ -83,7 +101,8 @@ class HostWorkspaceSensor(BaseSensor):
             entries = []
 
         for entry in entries[:40]:
-            if entry.name.startswith(".") or entry.name in SKIP_DIRS or is_secret_path(entry):
+            # Strictly never follow symlinks (prevents escape outside :ro mount and infinite cycles)
+            if entry.is_symlink() or entry.name.startswith(".") or entry.name in SKIP_DIRS or is_secret_path(entry):
                 continue
             if not entry.is_dir():
                 try:
@@ -129,7 +148,10 @@ class HostWorkspaceSensor(BaseSensor):
                     )
                     if lg.returncode == 0 and "|" in lg.stdout:
                         parts = lg.stdout.strip().split("|", 2)
-                        proj_info["last_commit_ts"] = float(parts[0])
+                        try:
+                            proj_info["last_commit_ts"] = float(parts[0])
+                        except ValueError:
+                            proj_info["last_commit_ts"] = 0.0
                         proj_info["last_commit"] = f"{parts[1]} {parts[2]}"[:140]
                     st_out = subprocess.run(
                         ["git", "-c", "safe.directory=*", "-C", str(entry), "status", "--porcelain"],
@@ -144,10 +166,13 @@ class HostWorkspaceSensor(BaseSensor):
             # Bounded shallow walk (max depth 3, max 160 files per project)
             scanned = 0
             base_depth = len(entry.parts)
-            for root, dirs, files in os.walk(entry):
+            for root, dirs, files in os.walk(entry, followlinks=False):
                 rpath = Path(root)
                 depth = len(rpath.parts) - base_depth
-                dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in SKIP_DIRS and not d.startswith(".") and not (rpath / d).is_symlink()
+                ]
                 if depth >= 3:
                     dirs[:] = []
                 for fname in files:
@@ -155,7 +180,7 @@ class HostWorkspaceSensor(BaseSensor):
                     if scanned > 160:
                         break
                     fpath = rpath / fname
-                    if is_secret_path(fpath):
+                    if fpath.is_symlink() or is_secret_path(fpath):
                         continue
                     try:
                         st = fpath.stat()
@@ -176,18 +201,16 @@ class HostWorkspaceSensor(BaseSensor):
                             "mtime": st.st_mtime,
                             "age_hours": round(age_h, 1),
                         })
-                    # Grab small README excerpt or recent TODO/FIXME items in text/code files (<= 64 KB)
+                    # Grab small README excerpt or recent TODO/FIXME items in text/code files (skips binary & oversized)
                     ext = fpath.suffix.lower()
-                    if fname.lower() in ("readme.md", "todo.md") and not proj_info["readme_excerpt"] and st.st_size <= 64 * 1024:
-                        try:
-                            txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                    if fname.lower() in ("readme.md", "todo.md") and not proj_info["readme_excerpt"]:
+                        txt = _read_small_text_safe(fpath, max_bytes=64 * 1024)
+                        if txt:
                             clean = re.sub(r"\s+", " ", txt).strip()
                             proj_info["readme_excerpt"] = clean[:220]
-                        except OSError:
-                            pass
-                    if age_h <= 72.0 and ext in (".py", ".ts", ".js", ".md", ".txt", ".go", ".rs") and st.st_size <= 48 * 1024 and len(todos) < 20:
-                        try:
-                            txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                    if age_h <= 72.0 and ext in (".py", ".ts", ".js", ".md", ".txt", ".go", ".rs") and len(todos) < 20:
+                        txt = _read_small_text_safe(fpath, max_bytes=48 * 1024)
+                        if txt:
                             for m in re.finditer(r"(?:TODO|FIXME|HACK)[:：\s]+([^\n]{6,110})", txt):
                                 proj_info["todo_count"] += 1
                                 todos.append({
@@ -197,8 +220,6 @@ class HostWorkspaceSensor(BaseSensor):
                                 })
                                 if len(todos) >= 20:
                                     break
-                        except OSError:
-                            pass
                 if scanned > 160:
                     break
 
@@ -237,9 +258,9 @@ class HostWorkspaceSensor(BaseSensor):
             ).hexdigest()[:16]
             if fp in self._seen_fingerprints:
                 continue
-            self._seen_fingerprints.add(fp)
-            if len(self._seen_fingerprints) > 400:
-                self._seen_fingerprints = set(list(self._seen_fingerprints)[-200:])
+            self._seen_fingerprints[fp] = None
+            while len(self._seen_fingerprints) > 400:
+                self._seen_fingerprints.popitem(last=False)
             signals.append(
                 Signal(
                     topic="env.host.workspace",
@@ -272,7 +293,7 @@ class HostDownloadsSensor(BaseSensor):
         self.root_dir = Path(root_dir)
         self.min_poll_interval_s = min_poll_interval_s
         self._last_poll_ts: float = 0.0
-        self._seen_fingerprints: set[str] = set()
+        self._seen_fingerprints: OrderedDict[str, None] = OrderedDict()
         self.last_snapshot: dict[str, Any] = {}
 
     def scan_snapshot(self) -> dict[str, Any]:
@@ -288,7 +309,7 @@ class HostDownloadsSensor(BaseSensor):
             entries = []
 
         for entry in entries:
-            if entry.name.startswith(".") or is_secret_path(entry):
+            if entry.is_symlink() or entry.name.startswith(".") or is_secret_path(entry):
                 continue
             try:
                 st = entry.stat()
@@ -339,9 +360,9 @@ class HostDownloadsSensor(BaseSensor):
             fp = hashlib.sha256(f"{it['name']}:{int(it['mtime'])}".encode()).hexdigest()[:16]
             if fp in self._seen_fingerprints:
                 continue
-            self._seen_fingerprints.add(fp)
-            if len(self._seen_fingerprints) > 400:
-                self._seen_fingerprints = set(list(self._seen_fingerprints)[-200:])
+            self._seen_fingerprints[fp] = None
+            while len(self._seen_fingerprints) > 400:
+                self._seen_fingerprints.popitem(last=False)
             topic = "env.game.download" if it["category"] == "game_asset" else "env.host.downloads"
             signals.append(
                 Signal(

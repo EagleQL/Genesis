@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -105,7 +106,8 @@ class RSSSensor(BaseSensor):
         self.sensor_id = sensor_id
         self.store = store
         self.max_retries = max(1, int(max_retries))
-        self._seen_ids: set[str] = set()
+        self._max_seen_ids = 4096
+        self._seen_ids: OrderedDict[str, None] = OrderedDict()
         self._consecutive_failures = 0
         self._next_allowed_ts = 0.0
         self.last_poll_ts = 0.0
@@ -161,9 +163,9 @@ class RSSSensor(BaseSensor):
                 if self.store is not None and self.store.has_seen_entry(
                     self.sensor_id, dedup
                 ):
-                    self._seen_ids.add(dedup)
+                    self._remember_seen(dedup)
                     continue
-                self._seen_ids.add(dedup)
+                self._remember_seen(dedup)
                 if self.store is not None:
                     self.store.mark_seen_entry(self.sensor_id, dedup)
                 emitted.append(
@@ -182,6 +184,11 @@ class RSSSensor(BaseSensor):
             self._next_allowed_ts = 0.0
         self.emitted_total += len(emitted)
         return emitted
+
+    def _remember_seen(self, dedup: str) -> None:
+        self._seen_ids[dedup] = None
+        while len(self._seen_ids) > self._max_seen_ids:
+            self._seen_ids.popitem(last=False)
 
     @staticmethod
     def _parse_feed(raw: bytes, feed_url: str) -> list[dict[str, Any]]:
