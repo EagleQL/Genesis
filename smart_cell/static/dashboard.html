@@ -32,6 +32,10 @@
   button.primary:hover { background: #388bfd; color: #fff; }
   button.good:hover { border-color: var(--ok); color: var(--ok); }
   button.bad:hover { border-color: var(--err); color: var(--err); }
+  button.good.active { background: rgba(63,185,80,0.18); border-color: var(--ok); color: var(--ok); font-weight: 700; cursor: default; }
+  button.bad.active { background: rgba(248,81,73,0.18); border-color: var(--err); color: var(--err); font-weight: 700; cursor: default; }
+  button.good.active:hover, button.bad.active:hover { border-color: var(--ok); color: var(--ok); }
+  button.bad.active:hover { border-color: var(--err); color: var(--err); }
 
   .shell { flex: 1; display: flex; min-height: 0; overflow: hidden; }
   aside.sidebar { width: 224px; flex-shrink: 0; background: #11161d; border-right: 1px solid var(--border);
@@ -4936,13 +4940,22 @@ function renderOutputsHtml(outs, limit) {
   const L = t();
   const list = limit ? outs.slice(0, limit) : outs;
   return list.length ? list.map(o => {
-    const fbTag = (o.feedback || []).map(f => (f.score > 0 ? "+1" : "-1")).join(" ");
+    const fb = o.feedback || [];
+    // recent_feedback is newest-first, so fb[0] is the current verdict
+    const verdict = fb.length ? fb[0].score : 0;
+    const fbTag = fb.map(f => (f.score > 0 ? "+1" : "-1")).join(" ");
+    const useBtn = verdict > 0
+      ? `<button class="good active" disabled>✓ ${esc(L.btnUseful)}</button>`
+      : `<button class="good" onclick="sendFeedback('${esc(o.output_id)}', 1)">${esc(L.btnUseful)}</button>`;
+    const noisyBtn = verdict < 0
+      ? `<button class="bad active" disabled>✓ ${esc(L.btnNoisy)}</button>`
+      : `<button class="bad" onclick="sendFeedback('${esc(o.output_id)}', -1)">${esc(L.btnNoisy)}</button>`;
     return `<div class="out-item">` +
       `<div class="out-head"><strong>${esc(o.title)}</strong><span class="pill sev-${esc(o.severity)}">${esc((L.topicMap && L.topicMap[o.topic]) || o.topic)} | ${esc((L.sevMap && L.sevMap[o.severity]) || o.severity)}</span></div>` +
       `<div class="out-body">${esc(o.body)}</div>` +
       `<div class="out-meta">` +
         `<span class="mono">id=${esc(o.output_id)} | ${esc(L.fromLabel)}=<a href="#inspector" style="color:var(--accent);text-decoration:none;" onclick="event.preventDefault();inspectCell('${esc(o.source_cell)}')">${esc(o.source_cell)}</a> ${fbTag ? "| fb:" + esc(fbTag) : ""}</span>` +
-        `<span><button class="good" onclick="sendFeedback('${esc(o.output_id)}', 1)">${esc(L.btnUseful)}</button> <button class="bad" onclick="sendFeedback('${esc(o.output_id)}', -1)">${esc(L.btnNoisy)}</button></span>` +
+        `<span>${useBtn} ${noisyBtn}</span>` +
       `</div></div>`;
   }).join("") : `<div class="muted">${esc(L.noOutputs)}</div>`;
 }
