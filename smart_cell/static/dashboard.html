@@ -748,7 +748,13 @@
             <span data-i18n="outputsHeader">用户产出与因果反馈环</span>
             <span id="outCount" class="mono muted">0 条产出</span>
           </div>
-          <div class="card-bd scroll-pane" style="max-height:620px;" id="outputsPane"></div>
+          <div class="card-bd" style="max-height:620px;display:flex;flex-direction:column;">
+            <div class="form-row" style="margin-bottom:8px;flex:0 0 auto;">
+              <input id="outSearch" placeholder="关键词搜索标题/正文/主题/来源/output_id（空格分隔多关键词）" style="flex:1;" oninput="onOutputSearch(this.value)">
+              <button onclick="clearOutputSearch()" style="flex:0 0 auto;">✕ 清除</button>
+            </div>
+            <div class="scroll-pane" style="flex:1 1 auto;min-height:0;" id="outputsPane"></div>
+          </div>
         </div>
         <div class="card">
           <div class="card-hd">
@@ -4859,6 +4865,32 @@ function renderStream(s) {
   }
 }
 
+let OUTPUT_SEARCH = "";
+function onOutputSearch(v) {
+  OUTPUT_SEARCH = (v || "").trim().toLowerCase();
+  if (STATE) renderOutputsPane(STATE.outputs || []);
+}
+function clearOutputSearch() {
+  const el = document.getElementById("outSearch");
+  if (el) el.value = "";
+  onOutputSearch("");
+}
+function filteredOutputs(outs) {
+  if (!OUTPUT_SEARCH) return outs;
+  const toks = OUTPUT_SEARCH.split(/\s+/).filter(Boolean);
+  return outs.filter(o => {
+    const hay = ((o.title || "") + " " + (o.body || "") + " " + (o.topic || "") + " " + (o.source_cell || "") + " " + (o.output_id || "")).toLowerCase();
+    return toks.every(tk => hay.includes(tk));
+  });
+}
+function renderOutputsPane(outs) {
+  const L = t();
+  const filtered = filteredOutputs(outs || []);
+  const countEl = document.getElementById("outCount");
+  if (countEl) countEl.textContent = OUTPUT_SEARCH ? L.outCount(filtered.length) + ` / 共 ${(outs || []).length}` : L.outCount((outs || []).length);
+  const pane = document.getElementById("outputsPane");
+  if (pane) pane.innerHTML = renderOutputsHtml(filtered, 0);
+}
 function renderOutputsHtml(outs, limit) {
   const L = t();
   const list = limit ? outs.slice(0, limit) : outs;
@@ -4986,8 +5018,7 @@ function _renderBadgesAndActiveTables(s) {
     }).join("");
     renderStream(s);
   } else if (ACTIVE_VIEW === "outputs") {
-    document.getElementById("outCount").textContent = L.outCount(outs.length);
-    document.getElementById("outputsPane").innerHTML = renderOutputsHtml(outs, 0);
+    renderOutputsPane(outs);
   } else if (ACTIVE_VIEW === "overview") {
     document.getElementById("overviewOutputs").innerHTML = renderOutputsHtml(outs, 3);
   } else if (ACTIVE_VIEW === "inspector") {
