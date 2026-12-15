@@ -346,8 +346,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--paused", action="store_true", help="Start with background loop paused")
     p_serve.add_argument("--driver", default="auto", choices=drivers)
     p_serve.add_argument("--model", default=None)
-    p_serve.add_argument("--hourly-llm-limit", type=int, default=default_hourly_limit, help="Optional max LLM calls per rolling hour (0=governed by dollar budget)")
-    p_serve.add_argument("--daily-usd-budget", type=float, default=default_daily_budget, help="24h USD budget; hourly limit is daily_usd_budget/24 (0=unlimited)")
+    p_serve.add_argument("--hourly-llm-limit", type=int, default=default_hourly_limit, help="Optional max LLM calls per rolling hour (0=governed by dollar budget; FreeLLM=unlimited)")
+    p_serve.add_argument("--daily-usd-budget", type=float, default=default_daily_budget, help="24h USD budget; hourly limit is daily_usd_budget/24 (0=unlimited; FreeLLM ignored)")
     p_serve.add_argument("--goal", default=DEFAULT_GOAL)
     p_serve.set_defaults(func=cmd_serve)
 

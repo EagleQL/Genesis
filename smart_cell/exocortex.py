@@ -11,7 +11,7 @@ from typing import Any
 
 from .agency import OrganismAgency
 from .explorer import OrganismExplorer
-from .llm import GeminiBrain, estimate_cost_usd
+from .llm import GeminiBrain, OpenAICompatBrain, estimate_cost_usd, is_free_provider
 from .runtime import CellRuntime
 from .stem import StemCell
 from .types import CellRecord, CellStatus, Signal, TokenUsage
@@ -119,6 +119,63 @@ class ExocortexMissionEngine:
         self.explorer = explorer
         self._exocortex_call_fn = exocortex_call_fn
 
+    def handle_organism_query(self, signal: Signal) -> list[dict[str, Any]]:
+        """Answers strategic doubts/questions from organisms to optimize their behavior.
+        Strictly rate-limited to prevent abuse (max 1 call per organism per 20 minutes).
+        """
+        payload = signal.payload or {}
+        query = payload.get("query")
+        cell_id = signal.source
+        if not query or not isinstance(query, str) or not cell_id:
+            return []
+
+        # 1. Check rate limit in store (low-frequency exocortex queries)
+        now = time.time()
+        last_ts = self.runtime.store.get_kv(f"last_query_ts:{cell_id}", 0.0)
+        if (now - float(last_ts)) < 1200.0:  # 20 minutes cooldown
+            return []
+
+        # 2. Construct specific reasoning prompt
+        cell = self.runtime.store.get_cell(cell_id)
+        if not cell:
+            return []
+
+        prompt = (
+            f"你正在为「造物 · Genesis」生态圈中的一个细胞实体（ID: {cell_id}, 名称: {cell.name}, 角色: {cell.role}）提供智力咨询。\n"
+            f"该细胞遇到了以下疑问或需要行为优化建议：\n"
+            f"--- 疑问内容 ---\n{query}\n----------------\n\n"
+            "请基于该细胞的职责、上下游订阅关系以及当前的生存现状，给出一份简练、深刻且具有启发性的中文建议（≤300字）。\n"
+            "帮助它优化其处理逻辑、提高信号产出质量或降低不必要的能耗。禁止废话，直击痛点。"
+        )
+
+        # 3. Call exocortex (bypass evolution quota check if it's a strategic query, but still recorded)
+        # Note: We use a dedicated internal method that doesn't check quota if it's high-merit,
+        # but here we'll just use the standard call as it's already recorded.
+        res = self._call_gemini_exocortex(prompt)
+        if not res:
+            return []
+
+        text, usage = res
+        self.runtime.store.set_kv(f"last_query_ts:{cell_id}", now)
+
+        return [{
+            "topic": "internal.organism.insight",
+            "payload": {
+                "target_cell": cell_id,
+                "query": query,
+                "insight": text,
+                "usage": {
+                    "total_tokens": usage.total_tokens,
+                    "latency_ms": usage.latency_ms
+                }
+            }
+        }]
+
+    def handle(self, signal: Signal) -> list[dict[str, Any]]:
+        if signal.topic == "cell.query.reasoning":
+            return self.handle_organism_query(signal)
+        return []
+
     def _call_gemini_exocortex(
         self, prompt_text: str
     ) -> tuple[str, TokenUsage] | None:
@@ -126,11 +183,81 @@ class ExocortexMissionEngine:
             return self._exocortex_call_fn(prompt_text)
 
         brain = self.stem.brain
-        if not isinstance(brain, GeminiBrain):
+        if not isinstance(brain, (GeminiBrain, OpenAICompatBrain)):
             return None
         quota = self.stem.quota_status()
         if quota.get("degraded"):
             return None
+
+        sys_prompt = (
+            "你是「造物 · Genesis」多生命体生态圈的高级外脑（Exocortex）。"
+            "当底层细胞群与器官收集完信息后，你负责整合推理并产出高质量、结构化、可直接执行的中文交付报告。"
+            "禁止编造未提供的来源；紧扣人类委托目标，给出清晰结论与可执行下一步。"
+        )
+
+        if isinstance(brain, OpenAICompatBrain):
+            body = {
+                "model": brain.model,
+                "temperature": 0.3,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": prompt_text},
+                ],
+            }
+            headers = {"Content-Type": "application/json"}
+            if brain.api_key:
+                headers["Authorization"] = f"Bearer {brain.api_key}"
+            req = urllib.request.Request(
+                f"{brain.base_url}/chat/completions",
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            t0 = time.monotonic()
+            try:
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                return None
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            choices = raw.get("choices") if isinstance(raw, dict) else []
+            if not isinstance(choices, list) or not choices:
+                return None
+            msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+            text = msg.get("content", "").strip() if isinstance(msg, dict) else ""
+            if not text:
+                return None
+            usage_dict = raw.get("usage") or {}
+            in_tok = int(usage_dict.get("prompt_tokens") or 0)
+            out_tok = int(usage_dict.get("completion_tokens") or 0)
+            tot_tok = int(usage_dict.get("total_tokens") or (in_tok + out_tok))
+            cost = estimate_cost_usd(brain.driver_name, brain.model, in_tok, out_tok)
+            usage = TokenUsage(
+                driver="openai-exocortex",
+                model=brain.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                thinking_tokens=0,
+                cached_tokens=0,
+                total_tokens=tot_tok,
+                cost_usd=cost,
+                latency_ms=latency_ms,
+                status="ok",
+            )
+            self.runtime.store.record_llm_usage(
+                tick=self.stem.tick_count,
+                driver=usage.driver,
+                model=brain.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                thinking_tokens=0,
+                cached_tokens=0,
+                total_tokens=tot_tok,
+                cost_usd=cost,
+                latency_ms=latency_ms,
+                status="ok",
+            )
+            return (text, usage)
 
         url = build_gemini_generate_url(brain.base_url, brain.model)
         gen_cfg: dict[str, Any] = {

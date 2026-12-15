@@ -1448,9 +1448,19 @@ const I18N = {
     uBreakdown: (i, o, th, c) => `输入 ${i} · 输出 ${o}` + (th ? ` · 思考 ${th}` : "") + (c ? ` · 缓存 ${c}` : ""),
     uRate: (r) => `$${r.input}/$${r.output} 每百万`,
     uQuotaTitle: "每小时费用限额 (24h/24)",
-    uQuotaPill: (q) => q.hourly_usd_budget > 0
-      ? (q.degraded ? `小时预算已满 ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)} · 纯代码降级` : `小时预算: ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)}`)
-      : (q.hourly_limit > 0 ? `小时限额: ${q.used_last_hour}/${q.hourly_limit}` : `小时预算: 不限`),
+    uQuotaPill: (q) => {
+        if (q.hourly_usd_budget > 0) {
+            const is_degraded = q.degraded;
+            const cap_text = is_degraded
+                ? `小时预算已满 ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)} · 纯代码降级`
+                : `小时预算: ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)}`;
+            return cap_text;
+        } else if (q.hourly_limit > 0) {
+            return `小时限额: ${q.used_last_hour}/${q.hourly_limit}`;
+        } else {
+            return "小时预算: 不限";
+        }
+    },
     uQuotaOk: "大模型在线", uQuotaDegraded: "纯代码降级中", uQuotaUnlimited: "不限额",
     uQuotaReset: (q) => `24h 已用 ${fmtUsd(q.spent_last_24h_usd)}/${fmtUsd(q.daily_usd_budget)} · 已降级纯代码（约 ${Math.ceil((q.reset_in_sec || 60) / 60)} 分钟后恢复）`,
     uQuotaAvail: (q) => `24h 已用 ${fmtUsd(q.spent_last_24h_usd)}/${fmtUsd(q.daily_usd_budget)}` + (q.est_hourly_calls ? ` · 约 ${q.est_hourly_calls} 次/时` : " · 超限自动降级纯代码"),
@@ -1651,9 +1661,19 @@ const I18N = {
     uBreakdown: (i, o, th, c) => `in ${i} · out ${o}` + (th ? ` · think ${th}` : "") + (c ? ` · cache ${c}` : ""),
     uRate: (r) => `$${r.input}/$${r.output} per 1M`,
     uQuotaTitle: "Hourly Cost Cap (24h/24)",
-    uQuotaPill: (q) => q.hourly_usd_budget > 0
-      ? (q.degraded ? `Hourly Cap ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)} · Pure-Code` : `Hourly Cap: ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)}`)
-      : (q.hourly_limit > 0 ? `LLM Quota: ${q.used_last_hour}/${q.hourly_limit}` : `Hourly Cap: unlimited`),
+    uQuotaPill: (q) => {
+        if (q.hourly_usd_budget > 0) {
+            const is_degraded = q.degraded;
+            const cap_text = is_degraded
+                ? `Hourly Cap ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)} · Pure-Code`
+                : `Hourly Cap: ${fmtUsd(q.spent_last_hour_usd)}/${fmtUsd(q.hourly_usd_budget)}`;
+            return cap_text;
+        } else if (q.hourly_limit > 0) {
+            return `LLM Quota: ${q.used_last_hour}/${q.hourly_limit}`;
+        } else {
+            return "Hourly Cap: unlimited";
+        }
+    },
     uQuotaOk: "LLM Active", uQuotaDegraded: "Pure-Code Fallback", uQuotaUnlimited: "Unlimited",
     uQuotaReset: (q) => `24h ${fmtUsd(q.spent_last_24h_usd)}/${fmtUsd(q.daily_usd_budget)} · Pure-code mode (~${Math.ceil((q.reset_in_sec || 60) / 60)}m to reset)`,
     uQuotaAvail: (q) => `24h ${fmtUsd(q.spent_last_24h_usd)}/${fmtUsd(q.daily_usd_budget)}` + (q.est_hourly_calls ? ` · ~${q.est_hourly_calls} calls/h` : " · auto-degrades at cap"),
@@ -2213,18 +2233,28 @@ function renderTopology(topo) {
 function renderQuota(q) {
   const L = t();
   if (!q) return;
+  const isFree = !!q.free_provider;
   const pill = document.getElementById("quotaPill");
-  pill.textContent = L.uQuotaPill(q);
+  if (isFree) {
+    pill.textContent = "FreeLLM 免费版 · 费用不限";
+  } else {
+    pill.textContent = L.uQuotaPill(q);
+  }
   pill.className = "pill mono " + (q.degraded ? "paused" : "running");
   const hasUsd = q.hourly_usd_budget > 0;
-  const limText = hasUsd
+  const limText = isFree
+    ? `${fmtUsd(q.spent_last_hour_usd)} 已消耗 · 无限额度`
+    : (hasUsd
     ? `${fmtUsd(q.spent_last_hour_usd)} / ${fmtUsd(q.hourly_usd_budget)}`
-    : (q.hourly_limit > 0 ? `${q.used_last_hour} / ${q.hourly_limit}` : `${fmtUsd(q.spent_last_hour_usd)} / ∞`);
+    : (q.hourly_limit > 0 ? `${q.used_last_hour} / ${q.hourly_limit}` : `${fmtUsd(q.spent_last_hour_usd)} / ∞`));
   document.getElementById("uQuotaVal").textContent = limText;
-  document.getElementById("uQuotaMode").textContent = `${q.active_driver || "-"} (${q.used_last_hour}次/h)`;
+  document.getElementById("uQuotaMode").textContent = `${q.active_driver || "-"} (${q.used_last_hour}次/h${isFree ? " · 免费不限额" : ""})`;
   const badge = document.getElementById("uQuotaBadge");
   const card = document.getElementById("quotaCard");
-  if (!hasUsd && q.hourly_limit <= 0) {
+  if (isFree) {
+    badge.textContent = "FreeLLM 免费无限额"; badge.className = "pill running"; card.style.borderColor = "var(--border)";
+    document.getElementById("uQuotaSub").textContent = `免费提供商 Token 不限额（每小时 ${q.used_last_hour} 次）· 24h 已用 ${fmtUsd(q.spent_last_24h_usd)}`;
+  } else if (!hasUsd && q.hourly_limit <= 0) {
     badge.textContent = L.uQuotaUnlimited; badge.className = "pill"; card.style.borderColor = "var(--border)";
     document.getElementById("uQuotaSub").textContent = L.uQuotaNoCap;
   } else if (q.degraded) {

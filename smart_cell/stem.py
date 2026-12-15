@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from .evolution_engine import PureCodeTurboEngine
-from .llm import BaseBrain, LocalHeuristicBrain
+from .llm import BaseBrain, LocalHeuristicBrain, is_free_provider
 from .runtime import CellRuntime
 from .types import CellRecord, CellStatus, EvolutionAction, TokenUsage
 
@@ -77,13 +77,18 @@ class StemCell:
         return st
 
     def quota_status(self) -> dict[str, Any]:
+        free = is_free_provider(self.brain.driver_name)
         st = self.runtime.store.llm_quota_status(
             hourly_limit=self.hourly_llm_limit,
             daily_usd_budget=self.daily_usd_budget,
         )
         is_llm = self.brain.driver_name != "local-heuristic"
-        degraded = bool(is_llm and st["degraded"])
+        # Free providers (FreeLLM, local-heuristic, ollama) never degrade based on spend,
+        # but still report configured budget (daily_usd_budget / 24h) for dashboard display.
+        degraded = False if free else bool(is_llm and st["degraded"])
         st["degraded"] = degraded
+        st["degrade_reasons"] = [] if free else st.get("degrade_reasons", [])
+        st["free_provider"] = free
         st["primary_driver"] = self.brain.driver_name
         st["active_driver"] = (
             self.fallback_brain.driver_name if degraded else self.brain.driver_name

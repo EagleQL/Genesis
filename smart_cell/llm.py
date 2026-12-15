@@ -32,8 +32,24 @@ MODEL_PRICING_PER_1M: list[tuple[str, tuple[float, float]]] = [
 ]
 
 
-def get_model_rates(driver: str, model: str) -> tuple[float, float]:
+def is_free_provider(driver: str) -> bool:
+    """Return True when the active LLM backend is a zero-cost gateway (e.g. FreeLLM).
+
+    Free providers never incur USD cost, so quota should never degrade on spend.
+    """
+    if os.environ.get("SMART_CELL_FREE_PROVIDER", "").lower() in ("true", "1", "yes"):
+        return True
     if driver in ("local-heuristic", "ollama"):
+        return True
+    if driver == "openai-compat":
+        base = os.environ.get("OPENAI_BASE_URL", "").lower()
+        if "freellm" in base:
+            return True
+    return False
+
+
+def get_model_rates(driver: str, model: str) -> tuple[float, float]:
+    if is_free_provider(driver):
         return (0.0, 0.0)
     env_in = os.environ.get("SMART_CELL_INPUT_PRICE_PER_1M", "").strip()
     env_out = os.environ.get("SMART_CELL_OUTPUT_PRICE_PER_1M", "").strip()
@@ -46,6 +62,7 @@ def get_model_rates(driver: str, model: str) -> tuple[float, float]:
     for pattern, rates in MODEL_PRICING_PER_1M:
         if pattern in m:
             return rates
+    # Fallback to test pricing if not found, or default
     return (0.30, 2.50)
 
 
@@ -182,11 +199,14 @@ class OpenAICompatBrain(BaseBrain):
         model: str,
         base_url: str = "https://api.openai.com/v1",
         timeout_s: float = 45.0,
+        driver_name_override: str | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
+        if driver_name_override:
+            self.driver_name = driver_name_override
 
     def propose(self, goal: str, snapshot: dict[str, Any]) -> list[EvolutionAction]:
         user_msg = json.dumps({"goal": goal, "snapshot": snapshot}, ensure_ascii=False)
@@ -1519,6 +1539,16 @@ def build_brain(driver: str = "auto", model: str | None = None) -> BaseBrain:
     anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     ollama_host = os.environ.get("OLLAMA_HOST", "").strip()
 
+    # FreeLLM priority / free provider preference: if auto and openai_key and (freellm or free provider flag), prefer openai-compat
+    is_freellm = "freellm" in openai_base.lower() or os.environ.get("SMART_CELL_FREE_PROVIDER", "").lower() in ("true", "1", "yes")
+    if (choice == "openai-compat") or (choice == "auto" and openai_key and is_freellm):
+        return OpenAICompatBrain(
+            api_key=openai_key,
+            model=model or os.environ.get("SMART_CELL_MODEL", "auto"),
+            base_url=openai_base,
+            driver_name_override="openai-compat",
+        )
+
     if choice == "gemini" or (choice == "auto" and gemini_key):
         if not gemini_key:
             raise ValueError("GEMINI_API_KEY (or GOOGLE_API_KEY) is required for gemini driver")
@@ -1546,6 +1576,7 @@ def build_brain(driver: str = "auto", model: str | None = None) -> BaseBrain:
             api_key=openai_key,
             model=model or os.environ.get("SMART_CELL_MODEL", "gpt-4o-mini"),
             base_url=openai_base,
+            driver_name_override="openai",
         )
 
     if choice == "ollama" or (choice == "auto" and ollama_host):

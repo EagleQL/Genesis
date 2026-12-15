@@ -140,6 +140,8 @@ class GeminiAndNewSensorsTests(unittest.TestCase):
             },
         )
         mock.start()
+        # Ensure we don't treat this test's mock endpoint as a free provider
+        os.environ["SMART_CELL_FREE_PROVIDER"] = "0"
         try:
             brain = GeminiBrain(
                 api_key="test-secret-key",
@@ -419,6 +421,45 @@ class GeminiAndNewSensorsTests(unittest.TestCase):
         finally:
             mock.stop()
 
+    def test_gemini_free_provider_quota_status(self) -> None:
+        # Test FreeLLM (openai-compat with freellm URL) - should never degrade
+        mock = _MockGeminiServer(status=200, response_obj={
+            "choices": [{"message": {"content": json.dumps({"actions": []})}}]
+        })
+        mock.start()
+        try:
+            import os
+            os.environ["OPENAI_BASE_URL"] = f"{mock.base_url}/v1"
+            os.environ["OPENAI_API_KEY"] = "test-key"
+            os.environ["SMART_CELL_FREE_PROVIDER"] = "true"
+
+            brain = build_brain("openai-compat", "gemini-2.5-flash")
+            stem = StemCell(
+                CellRuntime(tempfile.mkdtemp()),
+                brain,
+                hourly_llm_limit=0,  # No LLM limit
+                daily_usd_budget=0.0,  # No budget
+            )
+
+            # Check quota status - should not be degraded
+            q = stem.quota_status()
+            self.assertFalse(q["degraded"], "FreeLLM should never degrade quota")
+            self.assertTrue(q["free_provider"], "Should detect FreeLLM as free provider")
+            self.assertEqual(q["primary_driver"], "openai-compat")
+            self.assertEqual(q["active_driver"], "openai-compat")
+
+            # Should allow LLM calls
+            stem.evolve_once(force=True)
+            self.assertEqual(mock.call_count, 1)
+
+        finally:
+            mock.stop()
+            if "OPENAI_BASE_URL" in os.environ:
+                del os.environ["OPENAI_BASE_URL"]
+            if "OPENAI_API_KEY" in os.environ:
+                del os.environ["OPENAI_API_KEY"]
+            if "SMART_CELL_FREE_PROVIDER" in os.environ:
+                del os.environ["SMART_CELL_FREE_PROVIDER"]
 
 if __name__ == "__main__":
     unittest.main()
