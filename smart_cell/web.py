@@ -2118,7 +2118,7 @@ def create_web_server(
                 key = body.get("key")
                 value = body.get("value")
                 if key:
-                    self.store.set_setting(key, value)
+                    controller.runtime.store.set_setting(key, value)
                 self._send_json(200, {"ok": True})
                 return
 

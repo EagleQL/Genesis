@@ -29,8 +29,8 @@ def _out_field(item: Any, key: str, default: Any = "") -> Any:
 
 MAX_WORKSPACE_FILE_BYTES = 32 * 1024  # 32 KiB per written file
 MAX_WORKSPACE_FILES = 60
-ALLOWED_WRITE_SUBDIRS = ("notes", "journal", "artifacts", "scripts", "bridge")
-ALLOWED_WRITE_EXTS = {".md", ".txt", ".json", ".py"}
+ALLOWED_WRITE_SUBDIRS = ("notes", "journal", "artifacts", "scripts", "bridge", "logs")
+ALLOWED_WRITE_EXTS = {".md", ".txt", ".json", ".py", ".log"}
 
 
 @dataclass(frozen=True)
