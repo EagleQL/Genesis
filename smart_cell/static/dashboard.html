@@ -779,6 +779,12 @@
             </div>
             <div style="margin-bottom:8px;"><label class="muted" data-i18n="lblTitle">标题</label><input id="whTitle" value="生产灰度接口 5xx 错误飙升"></div>
             <div style="margin-bottom:10px;"><label class="muted" data-i18n="lblMsg">消息内容</label><textarea id="whMsg">v2.4 发布后 checkout-api 的 5xx 错误率超过 8%</textarea></div>
+        <div style="margin-bottom:10px;">
+            <label>
+                <input type="checkbox" id="webhookToggle" onchange="apiPost('/api/settings/set', {key: 'enable_webhook_push', value: this.checked ? 'true' : 'false'})">
+                启用 Webhook 实时推送
+            </label>
+        </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <button id="btnInject" class="primary" onclick="sendWebhook()">注入信号</button>
               <button id="btnInjectEvolve" onclick="sendWebhookAndEvolve()">注入并演化</button>

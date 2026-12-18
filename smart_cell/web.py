@@ -2114,6 +2114,14 @@ def create_web_server(
                 self._send_json(200 if res["ok"] else 404, res)
                 return
 
+            if path == "/api/settings/set":
+                key = body.get("key")
+                value = body.get("value")
+                if key:
+                    self.store.set_setting(key, value)
+                self._send_json(200, {"ok": True})
+                return
+
             if path == "/api/control":
                 running = body.get("running")
                 goal = body.get("goal")

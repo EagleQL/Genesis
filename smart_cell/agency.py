@@ -1669,6 +1669,23 @@ class OrganismAgency:
         ts: float,
         llm_extract_fn: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
+        # Check if webhook push is enabled
+        if self.runtime.store.get_setting("enable_webhook_push", "true") != "true":
+             self.runtime.store.record_organism_action(
+                action_id=action_id,
+                permission_key="external_webhook_post",
+                action_type="webhook_post",
+                target="[BLOCKED_BY_SETTING]",
+                summary="Webhook推送已关闭，内容已落盘。",
+                status="ok",
+                outcome="blocked_by_setting",
+                bytes_written=0,
+                ts=ts,
+            )
+             # Log the would-be payload to local file
+             self._safe_write_file("logs", "pending_webhooks.log", f"[{ts}] Webhook Blocked. Note: {custom_note}\n", append=True)
+             return {"ok": True, "status": "blocked_by_setting", "action_id": action_id}
+
         scope = self.get_scope("external_webhook_post")
         url = str(scope.get("webhook_url", "")).strip()
         if not url:
