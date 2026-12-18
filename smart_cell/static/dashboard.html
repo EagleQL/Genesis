@@ -5507,8 +5507,6 @@ function renderAgency(ag) {
   }
   const tBtn = document.getElementById("btnToggleAgency");
   if (tBtn) tBtn.textContent = ag.enabled ? L.agencyOn : L.agencyOff;
-  const permByKey = {};
-  perms.forEach(p => { permByKey[p.key] = p; });
 
   const kpis = document.getElementById("agencyKpis");
   if (kpis) {
@@ -5520,57 +5518,42 @@ function renderAgency(ag) {
   }
 
   const pCnt = document.getElementById("agencyPendingCount");
-  if (pCnt) pCnt.textContent = LANG === "zh" ? `${pending.length} 待审批 / ${reqs.length} 总记录` : `${pending.length} pending / ${reqs.length} total`;
+  if (pCnt) pCnt.textContent = LANG === "zh" ? `${pending.length} 待审批` : `${pending.length} pending`;
+
+  const latestReqByKey = {};
+  reqs.forEach(r => {
+    if (!latestReqByKey[r.permission_key]) latestReqByKey[r.permission_key] = r;
+  });
 
   const reqPane = document.getElementById("agencyRequestsPane");
   if (reqPane) {
-    if (!reqs.length) {
-      reqPane.innerHTML = `<div class="muted">${LANG === "zh" ? "暂无权限申请记录。随着进化阶段提升或点击右上角按钮，生命体会按需提出高权限申请。" : "No permission requests yet."}</div>`;
+    if (!pending.length) {
+      reqPane.innerHTML = `<div class="muted">${LANG === "zh" ? "当前无待审批的高权限申请。所有权限状态、开关与测试见下方「权限矩阵」。" : "No pending permission requests. Manage all permissions below."}</div>`;
     } else {
-      reqPane.innerHTML = reqs.slice(0, 12).map(r => {
-        const isPend = r.status === "pending";
+      reqPane.innerHTML = pending.slice(0, 12).map(r => {
         const rCol = r.risk_level === "high" ? "var(--err)" : (r.risk_level === "medium" ? "var(--warn)" : "var(--ok)");
-        const stCol = isPend ? "var(--warn)" : (r.status === "approved" ? "var(--ok)" : "var(--muted)");
         const needsUrl = r.permission_key === "external_webhook_post" || r.permission_key === "external_api_interact";
         const curUrl = (r.proposed_scope && (r.proposed_scope.webhook_url || r.proposed_scope.endpoint_url)) || "";
-        const permObj = permByKey[r.permission_key];
-        const isGrantedNow = Boolean(permObj && permObj.granted);
-        const isActiveNow = permObj ? permObj.active !== false : true;
-        const isWh = r.permission_key === "external_webhook_post";
-        const swBadge = isGrantedNow
-          ? (isActiveNow
-              ? `<span class="pill" style="border-color:var(--ok);color:var(--ok);">${LANG === "zh" ? (isWh ? "📡 推送: 开" : "开关: 开") : "ON"}</span>`
-              : `<span class="pill" style="border-color:var(--warn);color:var(--warn);">${LANG === "zh" ? (isWh ? "🔇 推送: 关(仅落盘)" : "开关: 关") : (isWh ? "OFF (Local Log)" : "OFF")}</span>`)
-          : "";
-        const approvedControls = (!isPend && isGrantedNow)
-          ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center;">` +
-              `<button style="border-color:${isActiveNow ? 'var(--ok)' : 'var(--warn)'};color:${isActiveNow ? 'var(--ok)' : 'var(--warn)'};" onclick="togglePermissionActive('${esc(r.permission_key)}')">${isActiveNow ? (LANG === "zh" ? (isWh ? "📡 开关: 开（点击暂停）" : "开关: 开") : "Switch: ON") : (LANG === "zh" ? (isWh ? "🔇 开关: 关(仅落盘)" : "⏸ 开关: 关") : "Switch: OFF")}</button>` +
-              `<button onclick="testPermission('${esc(r.permission_key)}')">${LANG === "zh" ? "🧪 测试" : "🧪 Test"}</button>` +
-              (needsUrl ? `<button onclick="openPermConfigModal('${esc(r.permission_key)}')">${LANG === "zh" ? "⚙ 配置/文档" : "⚙ Config"}</button>` : "") +
-            `</div>`
-          : "";
-        return `<div class="${isPend ? 'req-card' : 'cap-item'}" style="margin-bottom:8px;">` +
+        return `<div class="req-card" style="margin-bottom:8px;">` +
           `<div class="cap-title">` +
             `<span><strong style="color:var(--fg);">${esc(r.title)}</strong> <span class="mono muted">(${esc(r.permission_key)})</span></span>` +
-            `<span style="display:flex;gap:6px;flex-wrap:wrap;"><span class="pill" style="border-color:${rCol};color:${rCol};">${esc(r.risk_level)}</span><span class="pill" style="border-color:${stCol};color:${stCol};">${esc(r.status)}</span>${swBadge}</span>` +
+            `<span style="display:flex;gap:6px;flex-wrap:wrap;"><span class="pill" style="border-color:${rCol};color:${rCol};">${esc(r.risk_level)}</span><span class="pill" style="border-color:var(--warn);color:var(--warn);">pending</span></span>` +
           `</div>` +
           `<div style="font-size:12px;color:#c9d1d9;margin:5px 0;">${esc(r.rationale)}</div>` +
-          `<div class="mono muted" style="font-size:10.5px;">${esc(fmtTs(r.created_at))}` + (r.decision_note ? ` · ${esc(r.decision_note)}` : "") + `</div>` +
-          (isPend
-            ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">` +
-                (needsUrl
-                  ? `<div style="display:flex;gap:8px;flex-wrap:wrap;">` +
-                      `<input id="reqScopeUrl_${esc(r.id)}" placeholder="${r.permission_key==='external_webhook_post' ? '目标公网 Webhook URL (https://...)' : '目标公网 API URL (https://...)'}" value="${esc(curUrl)}" style="flex:1;min-width:220px;">` +
-                      `<input id="reqScopeDoc_${esc(r.id)}" placeholder="可选：API 文档地址 (OpenAPI/Swagger/HTML，留空自动探测)" value="${esc((r.proposed_scope && r.proposed_scope.doc_url) || '')}" style="flex:1;min-width:220px;">` +
-                    `</div>` +
-                    `<textarea id="reqScopeTpl_${esc(r.id)}" rows="2" class="mono" style="font-size:11px;" placeholder='可选：自定义 JSON 请求体模板，例如 {"event":"{{event_type}}","message":"{{summary}}"}（留空则由生命体查文档学习）'></textarea>`
-                  : "") +
-                `<div style="display:flex;gap:8px;flex-wrap:wrap;">` +
-                  `<button class="primary" onclick="decidePermReq('${esc(r.id)}', true, '${esc(r.permission_key)}')">${LANG === "zh" ? "✓ 批准权限" : "✓ Approve"}</button>` +
-                  `<button style="border-color:var(--err);color:var(--err);" onclick="decidePermReq('${esc(r.id)}', false, '${esc(r.permission_key)}')">${LANG === "zh" ? "✕ 拒绝" : "✕ Deny"}</button>` +
+          `<div class="mono muted" style="font-size:10.5px;">${esc(fmtTs(r.created_at))}</div>` +
+          `<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">` +
+            (needsUrl
+              ? `<div style="display:flex;gap:8px;flex-wrap:wrap;">` +
+                  `<input id="reqScopeUrl_${esc(r.id)}" placeholder="${r.permission_key==='external_webhook_post' ? '目标公网 Webhook URL (https://...)' : '目标公网 API URL (https://...)'}" value="${esc(curUrl)}" style="flex:1;min-width:220px;">` +
+                  `<input id="reqScopeDoc_${esc(r.id)}" placeholder="可选：API 文档地址 (OpenAPI/Swagger/HTML，留空自动探测)" value="${esc((r.proposed_scope && r.proposed_scope.doc_url) || '')}" style="flex:1;min-width:220px;">` +
                 `</div>` +
-              `</div>`
-            : approvedControls) +
+                `<textarea id="reqScopeTpl_${esc(r.id)}" rows="2" class="mono" style="font-size:11px;" placeholder='可选：自定义 JSON 请求体模板，例如 {"event":"{{event_type}}","message":"{{summary}}"}（留空则由生命体查文档学习）'></textarea>`
+              : "") +
+            `<div style="display:flex;gap:8px;flex-wrap:wrap;">` +
+              `<button class="primary" onclick="decidePermReq('${esc(r.id)}', true, '${esc(r.permission_key)}')">${LANG === "zh" ? "✓ 批准权限" : "✓ Approve"}</button>` +
+              `<button style="border-color:var(--err);color:var(--err);" onclick="decidePermReq('${esc(r.id)}', false, '${esc(r.permission_key)}')">${LANG === "zh" ? "✕ 拒绝" : "✕ Deny"}</button>` +
+            `</div>` +
+          `</div>` +
         `</div>`;
       }).join("");
     }
@@ -5583,8 +5566,21 @@ function renderAgency(ag) {
   if (mBody) {
     mBody.innerHTML = perms.map(p => {
       const rCol = p.risk_level === "high" ? "var(--err)" : (p.risk_level === "medium" ? "var(--warn)" : "var(--ok)");
-      const gCol = p.granted ? "var(--ok)" : "var(--muted)";
-      const gTxt = p.granted ? (LANG === "zh" ? "已授予" : "Granted") : (LANG === "zh" ? "锁定(需审批)" : "Locked");
+      const lastReq = latestReqByKey[p.key];
+      let gCol = p.granted ? "var(--ok)" : "var(--muted)";
+      let gTxt = p.granted ? (LANG === "zh" ? "已授予" : "Granted") : (LANG === "zh" ? "锁定(需审批)" : "Locked");
+      if (!p.granted && lastReq) {
+        if (lastReq.status === "pending") {
+          gCol = "var(--warn)";
+          gTxt = LANG === "zh" ? "待审批" : "Pending";
+        } else if (lastReq.status === "denied") {
+          gCol = "var(--err)";
+          gTxt = LANG === "zh" ? "已拒绝" : "Denied";
+        } else if (lastReq.status === "revoked") {
+          gCol = "var(--muted)";
+          gTxt = LANG === "zh" ? "已撤回" : "Revoked";
+        }
+      }
       const isWh = p.key === "external_webhook_post";
       const isExtApi = isWh || p.key === "external_api_interact";
       const isActive = p.active !== false;
