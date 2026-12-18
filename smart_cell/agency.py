@@ -150,6 +150,17 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
 
 PERMISSION_BY_KEY: dict[str, PermissionSpec] = {p.key: p for p in PERMISSION_CATALOG}
 
+ACTION_TO_PERMISSION: dict[str, str] = {
+    "write_note": "write_knowledge_note",
+    "write_journal": "write_memory_journal",
+    "write_artifact": "write_structured_artifact",
+    "script_draft": "workspace_script_draft",
+    "webhook_post": "external_webhook_post",
+    "external_api": "external_api_interact",
+    "host_bridge": "elevated_host_bridge",
+}
+PERMISSION_TO_ACTION: dict[str, str] = {v: k for k, v in ACTION_TO_PERMISSION.items()}
+
 
 from .morphology import (  # noqa: E402
     EVOLUTIONARY_CLADES,
@@ -200,14 +211,45 @@ class OrganismAgency:
         self._grants: dict[str, dict[str, Any]] = {}
         self._load_grants()
 
+    def is_permission_active(self, permission_key: str) -> bool:
+        if permission_key == "external_webhook_post":
+            raw = self.runtime.store.get_setting("enable_webhook_push", None)
+            if raw is not None:
+                return str(raw).strip().lower() in ("1", "true", "yes", "on")
+        with self._lock:
+            entry = self._grants.get(permission_key)
+            if isinstance(entry, dict) and "active" in entry:
+                return bool(entry["active"])
+        return True
+
+    def set_permission_active(self, permission_key: str, active: bool) -> dict[str, Any]:
+        if permission_key not in PERMISSION_BY_KEY:
+            raise ValueError(f"unknown_permission:{permission_key}")
+        spec = PERMISSION_BY_KEY[permission_key]
+        flag = bool(active)
+        with self._lock:
+            existing = dict(self._grants.get(permission_key) or {})
+            if not existing:
+                existing = {
+                    "granted": bool(spec.default_granted),
+                    "source": "default_bounded" if spec.default_granted else "locked",
+                    "scope": {"hourly_limit": spec.hourly_limit},
+                }
+            existing["active"] = flag
+            existing["updated_at"] = time.time()
+            self._grants[permission_key] = existing
+            self._save_grants()
+        if permission_key == "external_webhook_post":
+            self.runtime.store.set_setting("enable_webhook_push", "true" if flag else "false")
+        return {
+            "ok": True,
+            "permission_key": permission_key,
+            "active": flag,
+            "granted": self.has_permission(permission_key),
+        }
+
     def is_webhook_push_enabled(self) -> bool:
-        val = self.runtime.store.get_setting("enable_webhook_push", "true")
-        return str(val if val is not None else "true").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
+        return self.is_permission_active("external_webhook_post")
 
     def _load_grants(self) -> None:
         # Start from safe defaults
@@ -296,8 +338,10 @@ class OrganismAgency:
             **validated_scope,
         }
         with self._lock:
+            prev_active = bool((self._grants.get(permission_key) or {}).get("active", True))
             self._grants[permission_key] = {
                 "granted": bool(granted),
+                "active": prev_active if granted else True,
                 "source": source,
                 "scope": merged_scope,
                 "updated_at": time.time(),
@@ -323,6 +367,7 @@ class OrganismAgency:
             validated = self._validate_scope(permission_key, merged)
             self._grants[permission_key] = {
                 "granted": bool(existing.get("granted", PERMISSION_BY_KEY[permission_key].default_granted)),
+                "active": bool(existing.get("active", True)),
                 "source": existing.get("source", "human_configured"),
                 "scope": validated,
                 "updated_at": time.time(),
@@ -1253,14 +1298,16 @@ class OrganismAgency:
                     "external_webhook_post"
                 ).get("webhook_url"):
                     chosen = "webhook_post"
-                elif self.has_permission("elevated_host_bridge"):
+                elif self.has_permission("elevated_host_bridge") and self.is_permission_active("elevated_host_bridge"):
                     chosen = "host_bridge"
                 else:
                     chosen = "write_note"
             else:
-                if self.has_permission("external_api_interact") and self.get_scope(
-                    "external_api_interact"
-                ).get("endpoint_url"):
+                if (
+                    self.has_permission("external_api_interact")
+                    and self.is_permission_active("external_api_interact")
+                    and self.get_scope("external_api_interact").get("endpoint_url")
+                ):
                     chosen = "external_api"
                 elif self.has_permission("external_webhook_post") and self.get_scope(
                     "external_webhook_post"
@@ -1269,16 +1316,23 @@ class OrganismAgency:
                 else:
                     chosen = "write_note"
 
-        perm_map = {
-            "write_note": "write_knowledge_note",
-            "write_journal": "write_memory_journal",
-            "write_artifact": "write_structured_artifact",
-            "script_draft": "workspace_script_draft",
-            "webhook_post": "external_webhook_post",
-            "external_api": "external_api_interact",
-            "host_bridge": "elevated_host_bridge",
-        }
-        perm_key = perm_map.get(chosen)
+            # If the auto-picked non-webhook action is paused by its switch, fall back to an active local write
+            auto_perm = ACTION_TO_PERMISSION.get(chosen)
+            if auto_perm and auto_perm != "external_webhook_post" and not self.is_permission_active(auto_perm):
+                fallback = next(
+                    (
+                        a
+                        for a in ("write_note", "write_artifact", "write_journal")
+                        if self.has_permission(ACTION_TO_PERMISSION[a])
+                        and self.is_permission_active(ACTION_TO_PERMISSION[a])
+                    ),
+                    None,
+                )
+                if fallback is None:
+                    return {"ok": True, "skipped_reason": "all_actions_paused"}
+                chosen = fallback
+
+        perm_key = ACTION_TO_PERMISSION.get(chosen)
         if perm_key is None:
             raise ValueError(f"unknown_action_type:{chosen}")
 
@@ -1308,6 +1362,29 @@ class OrganismAgency:
                 "permission_key": perm_key,
                 "error": "permission_required",
                 "permission_request": req,
+            }
+
+        if perm_key != "external_webhook_post" and not self.is_permission_active(perm_key):
+            spec = PERMISSION_BY_KEY[perm_key]
+            summary = f"{spec.title_zh} 开关已关闭，已跳过执行"
+            self.runtime.store.record_organism_action(
+                action_id=action_id,
+                permission_key=perm_key,
+                action_type=chosen,
+                target=perm_key,
+                summary=summary,
+                status="blocked",
+                outcome="paused_by_switch",
+                bytes_written=0,
+                ts=now,
+            )
+            return {
+                "ok": True,
+                "status": "paused_by_switch",
+                "action_id": action_id,
+                "action_type": chosen,
+                "permission_key": perm_key,
+                "summary": summary,
             }
 
         self._last_act_ts = now
@@ -1952,7 +2029,9 @@ class OrganismAgency:
             permissions.append(
                 {
                     **spec.to_dict(),
+                    "action_type": PERMISSION_TO_ACTION.get(spec.key, ""),
                     "granted": bool(g.get("granted")),
+                    "active": self.is_permission_active(spec.key),
                     "source": g.get("source", "locked"),
                     "scope": g.get("scope") or {},
                     "updated_at": g.get("updated_at", 0.0),

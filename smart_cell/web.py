@@ -1213,6 +1213,19 @@ class ColonyController:
         self._broadcast_state()
         return {"ok": True, "permission_key": permission_key, "grant": res}
 
+    def toggle_permission_active(
+        self, permission_key: str, active: bool | None = None
+    ) -> dict[str, Any]:
+        with self._agency_lock:
+            next_val = (
+                bool(active)
+                if active is not None
+                else (not self.agency.is_permission_active(permission_key))
+            )
+            res = self.agency.set_permission_active(permission_key, next_val)
+        self._broadcast_state()
+        return res
+
     def _make_doc_llm_extractor(self) -> Any:
         def _llm_extract(doc_snippet: str) -> dict[str, Any] | None:
             res = self.missions._call_gemini_exocortex(
@@ -1607,8 +1620,8 @@ class ColonyController:
                     "agency_enabled", "true" if self.agency.enabled else "false"
                 )
             if webhook_push_enabled is not None:
-                self.runtime.store.set_setting(
-                    "enable_webhook_push", "true" if bool(webhook_push_enabled) else "false"
+                self.agency.set_permission_active(
+                    "external_webhook_post", bool(webhook_push_enabled)
                 )
             if speciation_enabled is not None:
                 self.speciation.enabled = bool(speciation_enabled)
@@ -2351,6 +2364,22 @@ def create_web_server(
                 scope = body.get("scope") if isinstance(body.get("scope"), dict) else {}
                 try:
                     res = controller.grant_permission_direct(perm_key, scope=scope)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, res)
+                return
+
+            if path.startswith("/api/agency/permission/") and path.endswith("/toggle"):
+                perm_key = urllib.parse.unquote(
+                    path[len("/api/agency/permission/") : -len("/toggle")]
+                )
+                active_val = body.get("active")
+                try:
+                    res = controller.toggle_permission_active(
+                        perm_key,
+                        active=bool(active_val) if active_val is not None else None,
+                    )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return

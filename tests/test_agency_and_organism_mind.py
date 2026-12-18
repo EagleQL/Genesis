@@ -546,6 +546,42 @@ class TestAgencyAndOrganismMind(unittest.TestCase):
         assert closed is not None
         self.assertEqual(closed["status"], "approved")
 
+    def test_per_permission_active_toggle_controls_execution_and_persists(self) -> None:
+        # Default-granted local write starts active=True
+        snap0 = self.agency.snapshot(age_years=15.0)
+        note_perm = next(p for p in snap0["permissions"] if p["key"] == "write_knowledge_note")
+        self.assertTrue(note_perm["granted"])
+        self.assertTrue(note_perm["active"])
+        self.assertEqual(note_perm["action_type"], "write_note")
+
+        # Turn off write_knowledge_note without revoking its grant
+        res_off = self.agency.set_permission_active("write_knowledge_note", False)
+        self.assertTrue(res_off["ok"])
+        self.assertFalse(res_off["active"])
+        self.assertTrue(self.agency.has_permission("write_knowledge_note"))
+
+        # Explicit execution is skipped cleanly with paused_by_switch
+        act_paused = self.agency.execute_action(
+            action_type="write_note", age_years=15.0, force=True
+        )
+        self.assertTrue(act_paused["ok"])
+        self.assertEqual(act_paused["status"], "paused_by_switch")
+
+        # Re-enabling resumes real write execution
+        self.agency.set_permission_active("write_knowledge_note", True)
+        act_live = self.agency.execute_action(
+            action_type="write_note", age_years=15.0, force=True
+        )
+        self.assertTrue(act_live["ok"])
+        self.assertEqual(act_live["status"], "ok")
+        self.assertTrue(act_live["target"].startswith("notes/"))
+
+        # Webhook toggle stays in sync with is_webhook_push_enabled()
+        self.agency.set_permission_active("external_webhook_post", False)
+        self.assertFalse(self.agency.is_webhook_push_enabled())
+        self.agency.set_permission_active("external_webhook_post", True)
+        self.assertTrue(self.agency.is_webhook_push_enabled())
+
 
 if __name__ == "__main__":
     unittest.main()
