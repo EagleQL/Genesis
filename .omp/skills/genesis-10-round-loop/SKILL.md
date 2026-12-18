@@ -19,7 +19,7 @@ description: Run a strict 10-round iterative optimization loop on Zaowu (smart-c
    python3 .omp/skills/genesis-10-round-loop/scripts/observe_5m.py --round <k> --seconds 300
    ```
    调用 `bash` 时设置足够大的 `timeout`（如 `timeout=420`），等待完整 5 分钟采样结束（中途不要提前打断）。
-3. **只读宿主机安全红线**：绝不放宽 `/mnt/host_workspace:ro` 与 `/mnt/host_downloads:ro` 的只读约束；绝不泄露或提交 `.env` 密钥。
+3. **只读宿主机与卷保护红线**：绝不放宽 `/mnt/host_workspace:ro` 与 `/mnt/host_downloads:ro` 的只读约束；绝不泄露或提交 `.env` 密钥；**严禁执行 `docker compose down -v` 或删除 `smart_cell_state` 持久化卷**；每次构建前必须先过 `python3 scripts/verify_guardrails.py`。
 4. **每轮留痕与进度播报**：每完成一轮（含 5 分钟实跑分析），使用 `out://` 向用户发送一份极简 5 行进度卡片（本轮改了什么、单测结果、5 分钟实跑关键指标与新发现、下一轮目标），让用户随时掌握长程优化节奏。
 5. **UI 验证不发截图**：若该轮修改了 `smart_cell/static/dashboard.html`，必须用无头浏览器校验 DOM 与零报错，但**绝不向用户发送截图**。
 
