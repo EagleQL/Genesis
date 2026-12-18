@@ -1138,6 +1138,7 @@ class ColonyController:
         action_type: str = "auto",
         custom_note: str = "",
         force: bool = False,
+        is_test: bool = False,
     ) -> dict[str, Any]:
         acquired = self._agency_lock.acquire(blocking=force)
         if not acquired:
@@ -1150,6 +1151,7 @@ class ColonyController:
                 force=force,
                 custom_note=custom_note,
                 llm_extract_fn=self._make_doc_llm_extractor(),
+                is_test=is_test,
             )
             payload = {**res, "ts": time.time()}
             if res.get("skipped_reason") is None or force:
@@ -2288,9 +2290,13 @@ def create_web_server(
                 action_type = str(body.get("action_type", "auto"))
                 custom_note = str(body.get("custom_note", ""))[:200]
                 force = bool(body.get("force", True))
+                is_test = bool(body.get("is_test", False))
                 try:
                     res = controller.trigger_agency_action(
-                        action_type=action_type, custom_note=custom_note, force=force
+                        action_type=action_type,
+                        custom_note=custom_note,
+                        force=force,
+                        is_test=is_test,
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})

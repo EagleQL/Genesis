@@ -1074,6 +1074,8 @@ class OrganismAgency:
         custom_note: str,
         ts: float,
         default_payload: dict[str, Any],
+        is_test: bool = False,
+        action_id: str = "",
     ) -> dict[str, Any]:
         scope = self.get_scope(permission_key)
         tpl = scope.get("payload_template")
@@ -1083,6 +1085,37 @@ class OrganismAgency:
                 tpl = learned["payload_template"]
         if not isinstance(tpl, dict) or not tpl:
             return default_payload
+
+        if is_test and permission_key == "external_webhook_post":
+            stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            tag = (action_id[-6:] if action_id else f"{int(ts) % 1000000:06d}")
+            test_title = f"[测试消息 · Webhook 连通性验证 #{tag}] 造物推送通道测试"
+            test_summary = (
+                f"这是一条由人类手动触发的 Webhook 测试消息（非生物体真实产出，仅用于验证通道连通性）。"
+                f"时间: {stamp} · 测试编号: {action_id or tag}"
+                + (f" · 备注: {custom_note}" if custom_note else "")
+            )
+            ctx: dict[str, Any] = {
+                "title": test_title[:120],
+                "summary": test_summary[:260],
+                "note": test_summary[:240],
+                "age_years": round(age_years, 2),
+                "organism": "造物·测试探针 (Webhook Test)",
+                "event_type": "webhook_test",
+                "severity": "info",
+                "stage": f"L{_stage_level_for_age(age_years)}",
+                "status": "test",
+                "ts": f"{int(ts)}_{tag}",
+                "highlights": [],
+                "feedback_hint": "本条为手动测试消息，无需进行能量奖惩反馈。",
+            }
+            rendered = self._render_template_value(tpl, ctx)
+            if isinstance(rendered, dict):
+                if isinstance(rendered.get("tags"), list):
+                    rendered["tags"] = ["Webhook测试", "连通性验证"]
+                if "url" in rendered and str(rendered.get("url", "")).startswith("https://example.com"):
+                    rendered["url"] = ""
+            return rendered
 
         outputs = self.runtime.store.list_outputs(limit=3)
         top_title = _out_field(outputs[0], "title", "造物生命体实时状态汇报") if outputs else "造物生命体实时状态汇报"
@@ -1151,6 +1184,7 @@ class OrganismAgency:
         force: bool = False,
         custom_note: str = "",
         llm_extract_fn: Callable[[str], dict[str, Any] | None] | None = None,
+        is_test: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         if not self.enabled and not force:
@@ -1245,7 +1279,12 @@ class OrganismAgency:
                 res = self._act_host_bridge(action_id, age_years, now)
             elif chosen == "webhook_post":
                 res = self._act_webhook_post(
-                    action_id, age_years, custom_note, now, llm_extract_fn=llm_extract_fn
+                    action_id,
+                    age_years,
+                    custom_note,
+                    now,
+                    llm_extract_fn=llm_extract_fn,
+                    is_test=is_test,
                 )
             elif chosen == "external_api":
                 res = self._act_external_api(
@@ -1552,6 +1591,7 @@ class OrganismAgency:
         ts: float,
         default_payload: dict[str, Any],
         llm_extract_fn: Callable[[str], dict[str, Any] | None] | None = None,
+        is_test: bool = False,
     ) -> dict[str, Any]:
         """Autonomous API call lifecycle:
         1) If no custom template or learned schema exists, organism autonomously probes docs & learns schema;
@@ -1571,7 +1611,13 @@ class OrganismAgency:
                 pass
 
         payload = self._build_external_payload(
-            permission_key, age_years, custom_note, ts, default_payload
+            permission_key,
+            age_years,
+            custom_note,
+            ts,
+            default_payload,
+            is_test=is_test,
+            action_id=action_id,
         )
         status_code, resp_text = self._http_post_fn(url, payload)
 
@@ -1613,7 +1659,13 @@ class OrganismAgency:
                     },
                 )
                 payload = self._build_external_payload(
-                    permission_key, age_years, custom_note, ts, default_payload
+                    permission_key,
+                    age_years,
+                    custom_note,
+                    ts,
+                    default_payload,
+                    is_test=is_test,
+                    action_id=action_id,
                 )
                 status_code, resp_text = self._http_post_fn(url, payload)
                 self_healed = 200 <= status_code < 400
@@ -1637,7 +1689,7 @@ class OrganismAgency:
             tags.append("4xx 自主反思自愈成功")
         tag_str = f"（{' · '.join(tags)}）" if tags else ""
         err_hint = f" · 服务端响应: {resp_text[:220]}" if (not is_ok and resp_text) else ""
-        label = "Webhook" if action_type == "webhook_post" else "白名单 API"
+        label = ("Webhook 测试" if is_test else "Webhook") if action_type == "webhook_post" else "白名单 API"
         summary = f"向已批准 {label} ({host}) 发起交互{tag_str}，HTTP {status_code}{err_hint}"
         self.runtime.store.record_organism_action(
             action_id=action_id,
@@ -1677,36 +1729,51 @@ class OrganismAgency:
         custom_note: str,
         ts: float,
         llm_extract_fn: Callable[[str], dict[str, Any] | None] | None = None,
+        is_test: bool = False,
     ) -> dict[str, Any]:
         # Check if outbound webhook push is enabled; if muted, archive outputs locally for review
         if not self.is_webhook_push_enabled():
-            outputs = self.runtime.store.list_outputs(limit=3)
             stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-            lines = [
-                f"=== [{stamp}] Webhook 推送已静默 · 本地留存 (age={age_years:.2f}y) ===",
-            ]
-            if custom_note:
-                lines.append(f"Note: {custom_note}")
-            if outputs:
-                for o in outputs:
-                    oid = _out_field(o, "output_id") or _out_field(o, "id")
-                    sev = _out_field(o, "severity", "info")
-                    topic = _out_field(o, "topic", "")
-                    title = _out_field(o, "title", "")
-                    body_excerpt = str(_out_field(o, "body", "")).replace("\n", " ").strip()[:240]
-                    lines.append(f"- [{sev}] [{topic}] {title} (id={oid})")
-                    if body_excerpt:
-                        lines.append(f"  {body_excerpt}")
+            if is_test:
+                tag = action_id[-6:]
+                outputs = []
+                lines = [
+                    f"=== [{stamp}] [测试消息 #{tag}] Webhook 推送已静默 · 本地留存 ===",
+                    f"说明: 手动触发的 Webhook 测试消息已被静默拦截并写入本地日志（非生物体真实产出）。",
+                    *( [f"Note: {custom_note}"] if custom_note else [] ),
+                    "",
+                ]
             else:
-                lines.append("- (暂无近期用户产出)")
-            lines.append("")
+                outputs = self.runtime.store.list_outputs(limit=3)
+                lines = [
+                    f"=== [{stamp}] Webhook 推送已静默 · 本地留存 (age={age_years:.2f}y) ===",
+                ]
+                if custom_note:
+                    lines.append(f"Note: {custom_note}")
+                if outputs:
+                    for o in outputs:
+                        oid = _out_field(o, "output_id") or _out_field(o, "id")
+                        sev = _out_field(o, "severity", "info")
+                        topic = _out_field(o, "topic", "")
+                        title = _out_field(o, "title", "")
+                        body_excerpt = str(_out_field(o, "body", "")).replace("\n", " ").strip()[:240]
+                        lines.append(f"- [{sev}] [{topic}] {title} (id={oid})")
+                        if body_excerpt:
+                            lines.append(f"  {body_excerpt}")
+                else:
+                    lines.append("- (暂无近期用户产出)")
+                lines.append("")
             rel, written = self._safe_write_file(
                 "logs",
                 "pending_webhooks.log",
                 "\n".join(lines) + "\n",
                 append=True,
             )
-            summary = f"Webhook 推送已关闭，产出已留存至 {rel}（+{written}B，含 {len(outputs)} 条产出）"
+            summary = (
+                f"Webhook 测试消息已按静默开关留存至 {rel}（+{written}B）"
+                if is_test
+                else f"Webhook 推送已关闭，产出已留存至 {rel}（+{written}B，含 {len(outputs)} 条产出）"
+            )
             self.runtime.store.record_organism_action(
                 action_id=action_id,
                 permission_key="external_webhook_post",
@@ -1716,7 +1783,7 @@ class OrganismAgency:
                 status="ok",
                 outcome="blocked_by_setting",
                 bytes_written=written,
-                details={"outputs_included": len(outputs), "archived_path": rel},
+                details={"outputs_included": len(outputs), "archived_path": rel, "is_test": is_test},
                 ts=ts,
             )
             return {
@@ -1735,27 +1802,46 @@ class OrganismAgency:
         ok, reason = is_safe_public_url(url)
         if not ok:
             raise ValueError(f"unsafe_webhook_url:{reason}")
-        outputs = self.runtime.store.list_outputs(limit=3)
-        default_payload = {
-            "source": "genesis-organism",
-            "age_years": round(age_years, 2),
-            "note": custom_note or "造物 · Genesis 生命体主动情报推送",
-            "highlights": [
-                {
-                    "output_id": _out_field(o, "output_id") or _out_field(o, "id"),
-                    "trace_id": _out_field(o, "trace_id"),
-                    "title": _out_field(o, "title"),
-                    "severity": _out_field(o, "severity"),
-                    "topic": _out_field(o, "topic"),
-                }
-                for o in outputs
-            ],
-            "feedback_hint": (
-                "如本条对你有用，请回复 +1；无用/噪音请回复 -1，并附上对应 output_id，"
-                "我们会将其转化为细胞能量奖惩。"
-            ),
-            "ts": ts,
-        }
+        if is_test:
+            stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            tag = action_id[-6:]
+            default_payload: dict[str, Any] = {
+                "source": "genesis-webhook-test",
+                "is_test": True,
+                "event_id": f"lf-test-{int(ts)}-{tag}",
+                "title": f"[测试消息 · Webhook 连通性验证 #{tag}] 造物推送通道测试",
+                "summary": (
+                    f"这是一条由人类手动触发的 Webhook 测试消息（非生物体真实产出，仅用于验证通道连通性）。"
+                    f"时间: {stamp} · 测试编号: {action_id}"
+                    + (f" · 备注: {custom_note}" if custom_note else "")
+                ),
+                "note": custom_note or "Webhook 推送通道连通性测试",
+                "age_years": round(age_years, 2),
+                "highlights": [],
+                "ts": ts,
+            }
+        else:
+            outputs = self.runtime.store.list_outputs(limit=3)
+            default_payload = {
+                "source": "genesis-organism",
+                "age_years": round(age_years, 2),
+                "note": custom_note or "造物 · Genesis 生命体主动情报推送",
+                "highlights": [
+                    {
+                        "output_id": _out_field(o, "output_id") or _out_field(o, "id"),
+                        "trace_id": _out_field(o, "trace_id"),
+                        "title": _out_field(o, "title"),
+                        "severity": _out_field(o, "severity"),
+                        "topic": _out_field(o, "topic"),
+                    }
+                    for o in outputs
+                ],
+                "feedback_hint": (
+                    "如本条对你有用，请回复 +1；无用/噪音请回复 -1，并附上对应 output_id，"
+                    "我们会将其转化为细胞能量奖惩。"
+                ),
+                "ts": ts,
+            }
         return self._execute_external_with_self_learning(
             action_id=action_id,
             permission_key="external_webhook_post",
@@ -1766,6 +1852,7 @@ class OrganismAgency:
             ts=ts,
             default_payload=default_payload,
             llm_extract_fn=llm_extract_fn,
+            is_test=is_test,
         )
 
     def _act_external_api(

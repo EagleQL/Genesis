@@ -1172,7 +1172,7 @@
             <button class="primary" onclick="triggerAgencyAct('write_note')" data-i18n="btnActNote">✍ 写入知识简报</button>
             <button onclick="triggerAgencyAct('write_artifact')" data-i18n="btnActArtifact">📦 更新索引 JSON</button>
             <button onclick="triggerAgencyAct('write_journal')" data-i18n="btnActJournal">📓 追加演化日记</button>
-            <button onclick="triggerAgencyAct('webhook_post')" data-i18n="btnActWebhook">📡 测试 Webhook 推送</button>
+            <button onclick="triggerAgencyAct('webhook_post', {isTest: true})" data-i18n="btnActWebhook">📡 测试 Webhook 推送</button>
             <button onclick="triggerAgencyAct('external_api')" data-i18n="btnActExtApi">🌐 测试外部 API 交互</button>
           </div>
         </div>
@@ -5651,12 +5651,13 @@ async function toggleWebhookPush() {
     : (LANG === "zh" ? "🔇 Webhook 推送已关闭，产出将自动留存至 logs/pending_webhooks.log 供回查" : "🔇 Webhook push muted; outputs archived to logs/pending_webhooks.log"));
 }
 
-async function triggerAgencyAct(actionType) {
+async function triggerAgencyAct(actionType, opts) {
   try {
+    const isTest = Boolean(opts && opts.isTest);
     const res = await fetch("/api/agency/act", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ action_type: actionType || "auto", force: true }),
+      body: JSON.stringify({ action_type: actionType || "auto", force: true, is_test: isTest }),
     });
     const data = await res.json();
     if (data.status === "blocked") {
@@ -5742,7 +5743,10 @@ async function savePermConfig(andTest) {
   await fetchState();
   if (andTest) {
     closePermConfigModal();
-    await triggerAgencyAct(permKey === "external_webhook_post" ? "webhook_post" : "external_api");
+    await triggerAgencyAct(
+      permKey === "external_webhook_post" ? "webhook_post" : "external_api",
+      { isTest: permKey === "external_webhook_post" }
+    );
   } else {
     closePermConfigModal();
   }

@@ -470,6 +470,57 @@ class TestAgencyAndOrganismMind(unittest.TestCase):
         self.assertTrue(res_live["ok"])
         self.assertEqual(len(self.posted), 1)
 
+    def test_webhook_test_mode_sends_distinct_test_payload_not_real_outputs(self) -> None:
+        self.agency.set_permission(
+            "external_webhook_post",
+            granted=True,
+            scope={
+                "webhook_url": "https://example.com/webhook",
+                "learned_schema": {
+                    "format": "embedded_api_docs_json",
+                    "fields": ["event_id", "title", "summary", "tags", "notify"],
+                    "payload_template": {
+                        "event_id": "lf-{{ts}}",
+                        "title": "{{title}}",
+                        "summary": "{{summary}}",
+                        "tags": ["AI安全", "RCE"],
+                        "notify": True,
+                    },
+                },
+            },
+        )
+        self.store.record_output(
+            UserOutput(
+                output_id="out_real_99",
+                trace_id="tr_real_99",
+                source_cell="cell_demo",
+                topic="user.digest",
+                title="REAL ORGANISM OUTPUT TITLE",
+                body="Real organism body that must not appear in manual webhook test.",
+                severity="high",
+                payload={},
+            )
+        )
+        r1 = self.agency.execute_action(
+            action_type="webhook_post", age_years=15.0, force=True, is_test=True
+        )
+        r2 = self.agency.execute_action(
+            action_type="webhook_post", age_years=15.0, force=True, is_test=True
+        )
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r2["ok"])
+        self.assertEqual(len(self.posted), 2)
+        p1 = self.posted[0][1]
+        p2 = self.posted[1][1]
+        self.assertIn("测试消息", p1["title"])
+        self.assertNotIn("REAL ORGANISM OUTPUT TITLE", p1["title"])
+        self.assertNotIn("Real organism body", p1["summary"])
+        self.assertEqual(p1["tags"], ["Webhook测试", "连通性验证"])
+        self.assertTrue(p1["notify"])
+        # Distinct event_id & title across consecutive clicks so remote dedup won't drop test #2
+        self.assertNotEqual(p1["event_id"], p2["event_id"])
+        self.assertNotEqual(p1["title"], p2["title"])
+
 
 if __name__ == "__main__":
     unittest.main()
