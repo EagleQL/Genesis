@@ -18,6 +18,7 @@ from smart_cell.llm import LocalHeuristicBrain
 from smart_cell.runtime import CellRuntime
 from smart_cell.stem import StemCell
 from smart_cell.store import StateStore
+from smart_cell.types import UserOutput
 from smart_cell.web import ColonyController, create_web_server
 
 
@@ -412,6 +413,62 @@ class TestAgencyAndOrganismMind(unittest.TestCase):
         self.assertTrue(healed["ok"], str(healed))
         self.assertTrue(healed["self_healed"])
         self.assertEqual(healed["http_status"], 200)
+
+    def test_webhook_push_mute_toggle_archives_outputs_locally_and_resumes(self) -> None:
+        self.agency.set_permission(
+            "external_webhook_post",
+            granted=True,
+            scope={"webhook_url": "https://example.com/webhook"},
+        )
+        self.store.record_output(
+            UserOutput(
+                output_id="out_mute_1",
+                trace_id="tr_mute_1",
+                source_cell="cell_demo",
+                topic="user.digest",
+                title="AI Kernel Breakthrough",
+                body="Detailed summary worth archiving when webhook push is muted.",
+                severity="info",
+                payload={},
+            )
+        )
+        self.assertTrue(self.agency.snapshot(age_years=10.0)["webhook_push_enabled"])
+
+        # Mute webhook push: must NOT call HTTP POST, must archive outputs locally
+        self.store.set_setting("enable_webhook_push", "false")
+        self.assertFalse(self.agency.snapshot(age_years=10.0)["webhook_push_enabled"])
+        res_muted = self.agency.execute_action(
+            action_type="webhook_post",
+            age_years=10.0,
+            force=True,
+            custom_note="静默期产出留存测试",
+        )
+        self.assertTrue(res_muted["ok"])
+        self.assertEqual(res_muted["status"], "blocked_by_setting")
+        self.assertEqual(res_muted["target"], "logs/pending_webhooks.log")
+        self.assertGreater(res_muted["bytes_written"], 0)
+        self.assertEqual(self.posted, [])
+
+        # Archived file is listed in workspace files and readable for review
+        ws_paths = [f["path"] for f in self.agency.list_workspace_files(limit=30)]
+        self.assertIn("logs/pending_webhooks.log", ws_paths)
+        archived = self.agency.read_workspace_file("logs/pending_webhooks.log")
+        self.assertIsNotNone(archived)
+        assert archived is not None
+        self.assertIn("静默期产出留存测试", archived["content"])
+        self.assertIn("AI Kernel Breakthrough", archived["content"])
+
+        # Re-enable webhook push: HTTP POST resumes
+        self.store.set_setting("enable_webhook_push", "true")
+        self.assertTrue(self.agency.snapshot(age_years=10.0)["webhook_push_enabled"])
+        res_live = self.agency.execute_action(
+            action_type="webhook_post",
+            age_years=10.0,
+            force=True,
+            custom_note="恢复推送",
+        )
+        self.assertTrue(res_live["ok"])
+        self.assertEqual(len(self.posted), 1)
 
 
 if __name__ == "__main__":

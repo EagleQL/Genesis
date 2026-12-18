@@ -200,6 +200,15 @@ class OrganismAgency:
         self._grants: dict[str, dict[str, Any]] = {}
         self._load_grants()
 
+    def is_webhook_push_enabled(self) -> bool:
+        val = self.runtime.store.get_setting("enable_webhook_push", "true")
+        return str(val if val is not None else "true").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
     def _load_grants(self) -> None:
         # Start from safe defaults
         grants: dict[str, dict[str, Any]] = {}
@@ -1669,22 +1678,55 @@ class OrganismAgency:
         ts: float,
         llm_extract_fn: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
-        # Check if webhook push is enabled
-        if self.runtime.store.get_setting("enable_webhook_push", "true") != "true":
-             self.runtime.store.record_organism_action(
+        # Check if outbound webhook push is enabled; if muted, archive outputs locally for review
+        if not self.is_webhook_push_enabled():
+            outputs = self.runtime.store.list_outputs(limit=3)
+            stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            lines = [
+                f"=== [{stamp}] Webhook 推送已静默 · 本地留存 (age={age_years:.2f}y) ===",
+            ]
+            if custom_note:
+                lines.append(f"Note: {custom_note}")
+            if outputs:
+                for o in outputs:
+                    oid = _out_field(o, "output_id") or _out_field(o, "id")
+                    sev = _out_field(o, "severity", "info")
+                    topic = _out_field(o, "topic", "")
+                    title = _out_field(o, "title", "")
+                    body_excerpt = str(_out_field(o, "body", "")).replace("\n", " ").strip()[:240]
+                    lines.append(f"- [{sev}] [{topic}] {title} (id={oid})")
+                    if body_excerpt:
+                        lines.append(f"  {body_excerpt}")
+            else:
+                lines.append("- (暂无近期用户产出)")
+            lines.append("")
+            rel, written = self._safe_write_file(
+                "logs",
+                "pending_webhooks.log",
+                "\n".join(lines) + "\n",
+                append=True,
+            )
+            summary = f"Webhook 推送已关闭，产出已留存至 {rel}（+{written}B，含 {len(outputs)} 条产出）"
+            self.runtime.store.record_organism_action(
                 action_id=action_id,
                 permission_key="external_webhook_post",
                 action_type="webhook_post",
-                target="[BLOCKED_BY_SETTING]",
-                summary="Webhook推送已关闭，内容已落盘。",
+                target=rel,
+                summary=summary,
                 status="ok",
                 outcome="blocked_by_setting",
-                bytes_written=0,
+                bytes_written=written,
+                details={"outputs_included": len(outputs), "archived_path": rel},
                 ts=ts,
             )
-             # Log the would-be payload to local file
-             self._safe_write_file("logs", "pending_webhooks.log", f"[{ts}] Webhook Blocked. Note: {custom_note}\n", append=True)
-             return {"ok": True, "status": "blocked_by_setting", "action_id": action_id}
+            return {
+                "ok": True,
+                "status": "blocked_by_setting",
+                "action_id": action_id,
+                "target": rel,
+                "bytes_written": written,
+                "summary": summary,
+            }
 
         scope = self.get_scope("external_webhook_post")
         url = str(scope.get("webhook_url", "")).strip()
@@ -1791,6 +1833,7 @@ class OrganismAgency:
         files = self.list_workspace_files(limit=30)
         return {
             "enabled": self.enabled,
+            "webhook_push_enabled": self.is_webhook_push_enabled(),
             "workspace_dir": str(self.workspace_dir),
             "stage_level": stage_lvl,
             "permissions": permissions,

@@ -441,9 +441,12 @@ class AutonomousWorkEngine:
                     custom_note="\n".join(compact_lines)[:900],
                 )
                 if isinstance(wh, dict):
+                    muted = wh.get("status") == "blocked_by_setting"
                     webhook_result = {
-                        "sent": bool(wh.get("ok")),
-                        "status": wh.get("http_status"),
+                        "sent": bool(wh.get("ok")) and not muted,
+                        "archived_locally": muted,
+                        "status": "muted_archived" if muted else wh.get("http_status"),
+                        "target": wh.get("target") if muted else None,
                         "summary": str(wh.get("summary") or wh.get("error") or "")[:240],
                     }
                 else:

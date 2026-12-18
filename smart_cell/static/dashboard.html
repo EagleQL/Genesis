@@ -779,12 +779,6 @@
             </div>
             <div style="margin-bottom:8px;"><label class="muted" data-i18n="lblTitle">标题</label><input id="whTitle" value="生产灰度接口 5xx 错误飙升"></div>
             <div style="margin-bottom:10px;"><label class="muted" data-i18n="lblMsg">消息内容</label><textarea id="whMsg">v2.4 发布后 checkout-api 的 5xx 错误率超过 8%</textarea></div>
-        <div style="margin-bottom:10px;">
-            <label>
-                <input type="checkbox" id="webhookToggle" onchange="apiPost('/api/settings/set', {key: 'enable_webhook_push', value: this.checked ? 'true' : 'false'})">
-                启用 Webhook 实时推送
-            </label>
-        </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <button id="btnInject" class="primary" onclick="sendWebhook()">注入信号</button>
               <button id="btnInjectEvolve" onclick="sendWebhookAndEvolve()">注入并演化</button>
@@ -1173,6 +1167,7 @@
           <span data-i18n="agencyTitle">受限写操作、外部交互权限与人类审批中心（高权限必须经你批准生效）</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
             <button id="btnToggleAgency" onclick="toggleAgencyEnabled()">受限写与行动: 开</button>
+            <button id="btnToggleWebhookPush" onclick="toggleWebhookPush()" title="关闭后停止向外部发送 Webhook，所有待推产出自动留存至工作区 logs/pending_webhooks.log 供随时回查">📡 Webhook 推送: 开</button>
             <button onclick="triggerProposePerm()" style="border-color:var(--warn);color:var(--warn);" data-i18n="btnProposePerm">🙋 让生命体评估权限申请</button>
             <button class="primary" onclick="triggerAgencyAct('write_note')" data-i18n="btnActNote">✍ 写入知识简报</button>
             <button onclick="triggerAgencyAct('write_artifact')" data-i18n="btnActArtifact">📦 更新索引 JSON</button>
@@ -1347,6 +1342,7 @@ const I18N = {
     agencyFilesHd: "生命体受限工作区产物（organism_workspace · 点击预览）",
     agencyActionsHd: "受限写入与外部交互执行审计（含拦截记录）",
     agencyOn: "受限写与行动: 开", agencyOff: "受限写与行动: 关",
+    webhookPushOn: "📡 Webhook 推送: 开", webhookPushOff: "🔇 Webhook 推送: 关(仅落盘)",
     thGhostOn: "包含凋亡细胞: 开", thGhostOff: "包含凋亡细胞: 关",
     thPause: "暂停动画", thPlay: "继续动画",
     thActMap: { firing: "处理信号中", mitosis: "繁殖分裂中", turbo: "纯代码变异评测", error: "执行报错", low_energy: "低能量预警", idle: "静息呼吸", dead: "已凋亡" },
@@ -1569,6 +1565,7 @@ const I18N = {
     agencyFilesHd: "Bounded Workspace Artifacts (organism_workspace · click to preview)",
     agencyActionsHd: "Bounded Action & External Interaction Audit Log",
     agencyOn: "Bounded Agency: ON", agencyOff: "Bounded Agency: OFF",
+    webhookPushOn: "📡 Webhook Push: ON", webhookPushOff: "🔇 Webhook Push: OFF (Local Log)",
     thGhostOn: "Show Apoptosed: ON", thGhostOff: "Show Apoptosed: OFF",
     thPause: "Pause Anim", thPlay: "Resume Anim",
     thActMap: { firing: "Firing", mitosis: "Dividing", turbo: "Turbo Eval", error: "Error", low_energy: "Low Energy", idle: "Breathing", dead: "Apoptosed" },
@@ -5516,6 +5513,13 @@ function renderAgency(ag) {
   }
   const tBtn = document.getElementById("btnToggleAgency");
   if (tBtn) tBtn.textContent = ag.enabled ? L.agencyOn : L.agencyOff;
+  const whPushOn = ag.webhook_push_enabled !== false;
+  const whBtn = document.getElementById("btnToggleWebhookPush");
+  if (whBtn) {
+    whBtn.textContent = whPushOn ? L.webhookPushOn : L.webhookPushOff;
+    whBtn.style.borderColor = whPushOn ? "var(--ok)" : "var(--warn)";
+    whBtn.style.color = whPushOn ? "var(--ok)" : "var(--warn)";
+  }
 
   const kpis = document.getElementById("agencyKpis");
   if (kpis) {
@@ -5576,19 +5580,27 @@ function renderAgency(ag) {
       const rCol = p.risk_level === "high" ? "var(--err)" : (p.risk_level === "medium" ? "var(--warn)" : "var(--ok)");
       const gCol = p.granted ? "var(--ok)" : "var(--muted)";
       const gTxt = p.granted ? (LANG === "zh" ? "已授予" : "Granted") : (LANG === "zh" ? "锁定(需审批)" : "Locked");
-      const isExtApi = p.key === "external_webhook_post" || p.key === "external_api_interact";
+      const isWh = p.key === "external_webhook_post";
+      const isExtApi = isWh || p.key === "external_api_interact";
+      const whMuteBadge = isWh
+        ? (whPushOn
+            ? `<div style="margin-top:4px;"><span class="pill" style="border-color:var(--ok);color:var(--ok);">${LANG === "zh" ? "📡 实时推送" : "📡 Live Push"}</span></div>`
+            : `<div style="margin-top:4px;"><span class="pill" style="border-color:var(--warn);color:var(--warn);">${LANG === "zh" ? "🔇 静默仅落盘" : "🔇 Muted (Local Log)"}</span></div>`)
+        : "";
       const sc = p.scope || {};
       const scopeHint =
         (sc.webhook_url || sc.endpoint_url ? `<div class="mono" style="font-size:10.5px;color:var(--accent);margin-top:2px;word-break:break-all;">target: ${esc(sc.webhook_url || sc.endpoint_url)}</div>` : "") +
         (sc.doc_url ? `<div class="mono" style="font-size:10.5px;color:var(--purple);margin-top:2px;word-break:break-all;">doc: ${esc(sc.doc_url)}</div>` : "") +
+        (isWh && !whPushOn ? `<div class="mono" style="font-size:10.5px;color:var(--warn);margin-top:2px;">📁 推送已暂停 · 产出自动留存至 logs/pending_webhooks.log（下方工作区产物可点击回查）</div>` : "") +
         (sc.payload_template ? `<div class="mono" style="font-size:10.5px;color:var(--ok);margin-top:2px;">✓ 已配置自定义请求体模板 (${Object.keys(sc.payload_template).length} 字段)</div>`
           : (sc.learned_schema ? `<div class="mono" style="font-size:10.5px;color:#2dd4bf;margin-top:2px;">📖 已从文档自动学习结构 (${(sc.learned_schema.fields||[]).join(", ")})</div>` : ""));
       return `<tr>` +
         `<td><div style="font-weight:600">${esc(LANG === "zh" ? p.title_zh : p.title_en)}</div><div class="mono muted" style="font-size:10.5px;">${esc(p.key)} · L${p.min_stage_level}+</div></td>` +
         `<td><span class="pill" style="border-color:${rCol};color:${rCol};">${esc(p.risk_level)}</span></td>` +
-        `<td><span class="pill" style="border-color:${gCol};color:${gCol};">${esc(gTxt)}</span></td>` +
+        `<td><span class="pill" style="border-color:${gCol};color:${gCol};">${esc(gTxt)}</span>${whMuteBadge}</td>` +
         `<td style="font-size:11.5px;color:#c9d1d9;">${esc(LANG === "zh" ? p.scope_desc_zh : p.scope_desc_en)}${scopeHint}</td>` +
         `<td><div style="display:flex;gap:4px;flex-wrap:wrap;">` +
+          (isWh ? `<button style="border-color:${whPushOn ? 'var(--warn)' : 'var(--ok)'};color:${whPushOn ? 'var(--warn)' : 'var(--ok)'};" onclick="toggleWebhookPush()">${whPushOn ? (LANG === "zh" ? "🔇 暂停推送" : "🔇 Mute Push") : (LANG === "zh" ? "📡 恢复推送" : "📡 Resume Push")}</button>` : "") +
           (isExtApi ? `<button onclick="openPermConfigModal('${esc(p.key)}')">⚙ 配置/文档</button>` : "") +
           (isExtApi ? `<button style="border-color:var(--purple);color:var(--purple);" onclick="learnPermDocQuick('${esc(p.key)}')">📖 查文档</button>` : "") +
           (p.granted
@@ -5629,6 +5641,14 @@ async function toggleAgencyEnabled() {
   const cur = Boolean(STATE && STATE.agency && STATE.agency.enabled);
   await apiPost("/api/control", { agency_enabled: !cur });
   toast(!cur ? (LANG === "zh" ? "受限写与行动已开启" : "Bounded agency enabled") : (LANG === "zh" ? "受限写与行动已暂停" : "Bounded agency paused"));
+}
+
+async function toggleWebhookPush() {
+  const cur = !(STATE && STATE.agency && STATE.agency.webhook_push_enabled === false);
+  await apiPost("/api/control", { webhook_push_enabled: !cur });
+  toast(!cur
+    ? (LANG === "zh" ? "📡 Webhook 实时推送已恢复" : "📡 Webhook push resumed")
+    : (LANG === "zh" ? "🔇 Webhook 推送已关闭，产出将自动留存至 logs/pending_webhooks.log 供回查" : "🔇 Webhook push muted; outputs archived to logs/pending_webhooks.log"));
 }
 
 async function triggerAgencyAct(actionType) {

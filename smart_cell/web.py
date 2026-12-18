@@ -1546,6 +1546,7 @@ class ColonyController:
         organism_explore_enabled: bool | None = None,
         organism_explore_max_level: int | None = None,
         agency_enabled: bool | None = None,
+        webhook_push_enabled: bool | None = None,
         speciation_enabled: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -1602,6 +1603,10 @@ class ColonyController:
                 self.agency.enabled = bool(agency_enabled)
                 self.runtime.store.set_setting(
                     "agency_enabled", "true" if self.agency.enabled else "false"
+                )
+            if webhook_push_enabled is not None:
+                self.runtime.store.set_setting(
+                    "enable_webhook_push", "true" if bool(webhook_push_enabled) else "false"
                 )
             if speciation_enabled is not None:
                 self.speciation.enabled = bool(speciation_enabled)
@@ -2119,6 +2124,7 @@ def create_web_server(
                 value = body.get("value")
                 if key:
                     controller.runtime.store.set_setting(key, value)
+                    controller._broadcast_state()
                 self._send_json(200, {"ok": True})
                 return
 
@@ -2134,6 +2140,7 @@ def create_web_server(
                 organism_explore_enabled = body.get("organism_explore_enabled")
                 organism_explore_max_level = body.get("organism_explore_max_level")
                 agency_enabled = body.get("agency_enabled")
+                webhook_push_enabled = body.get("webhook_push_enabled")
                 speciation_enabled = body.get("speciation_enabled")
                 if organism_explore_max_level is not None:
                     try:
@@ -2172,6 +2179,7 @@ def create_web_server(
                         organism_explore_enabled=organism_explore_enabled,
                         organism_explore_max_level=organism_explore_max_level,
                         agency_enabled=agency_enabled,
+                        webhook_push_enabled=webhook_push_enabled,
                         speciation_enabled=speciation_enabled,
                     )
                 except ValueError as exc:
