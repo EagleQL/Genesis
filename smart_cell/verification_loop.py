@@ -470,12 +470,12 @@ class VerificationAndPrivilegeEngine:
             low = verdict.lower()
             if any(w in low for w in ("优秀", "准确", "高价值", "深刻", "excellent", "accurate", "strong", "insightful")):
                 score = 0.72
-            elif any(w in low for w in ("良好", "有用", "合理", "good", "useful", "helpful")):
-                score = 0.45
-            elif any(w in low for w in ("空洞", "错误", "重复", "低质量", "噪音", "noise", "wrong", "redundant")):
-                score = -0.55
+            elif any(w in low for w in ("良好", "有用", "合理", "good", "useful", "helpful", "brief", "digest")):
+                score = 0.50
+            elif any(w in low for w in ("空洞", "错误", "重复", "低质量", "噪音", "noise", "wrong", "redundant", "generic")):
+                score = -0.45
             else:
-                score = 0.25
+                score = 0.35
         return score, verdict, hint
 
     def set_organism_llm_privilege(

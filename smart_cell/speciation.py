@@ -216,6 +216,7 @@ def _make_starter_organ_code(tissue_topic: str, org_name: str) -> str:
         "    title = str(p.get('title') or '新生物体洞察')[:120]\n"
         "    body = str(p.get('summary') or title)[:260]\n"
         "    sev = str(p.get('severity') or 'info')\n"
+        "    link = str(p.get('link') or p.get('url') or '').strip()\n"
         "    out_topic = 'user.alert' if sev in ('high', 'critical') else 'user.digest'\n"
         "    return [{\n"
         "        'topic': out_topic,\n"
@@ -223,6 +224,7 @@ def _make_starter_organ_code(tissue_topic: str, org_name: str) -> str:
         f"            'title': f'[{org_name}] ' + title,\n"
         "            'body': body,\n"
         "            'severity': sev,\n"
+        "            'url': link,\n"
         "        },\n"
         "    }], st\n"
     )

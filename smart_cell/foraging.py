@@ -188,6 +188,7 @@ def _meta_cognition_organ_code(topics: list[str]) -> tuple[str, list[dict[str, A
     title = str(p.get("title") or p.get("summary") or topic)[:120]
     summary = str(p.get("summary") or p.get("body") or title)[:400]
     sev = str(p.get("severity") or "info").lower()
+    link = str(p.get("link") or p.get("url") or "").strip()
     hist = list(st.get("recent", []))
     hist.append({"topic": topic, "title": title[:80], "sev": sev})
     if len(hist) > 12:
@@ -214,6 +215,7 @@ def _meta_cognition_organ_code(topics: list[str]) -> tuple[str, list[dict[str, A
                     "title": f"跨域认知简报 ({len(uniq_topics)}维): {title[:60]}",
                     "body": f"{summary}\\n\\n[内观记忆已追踪 {len(uniq_topics)} 个组织通道: {', '.join(uniq_topics[:5])}]",
                     "severity": sev if sev in ("info", "low", "medium", "high", "critical") else "info",
+                    "url": link,
                 },
             }
         )
@@ -439,8 +441,8 @@ class ForagingEngine:
             sum(1 for d in cov if d["status"] == "uncharted") / max(1, len(cov))
         )
         fld = field if field is not None else self.compute_nutrient_field()
-        hotspot_boost = 0.2 if any(f["zone"] == "hotspot" for f in fld) else 0.0
-        drive = round(min(1.0, avg_hunger * 0.55 + uncharted_ratio * 0.35 + hotspot_boost), 3)
+        hotspot_boost = 0.25 if any(f["zone"] == "hotspot" for f in fld) else 0.0
+        drive = round(min(1.0, avg_hunger * 0.5 + uncharted_ratio * 0.4 + hotspot_boost), 3)
         return drive, hungry_list
 
     def summary(self) -> dict[str, Any]:

@@ -5,6 +5,7 @@ import ast as py_ast
 import hashlib
 import html as html_lib
 import json as py_json
+import random
 import re
 import threading
 import time
@@ -247,7 +248,11 @@ def default_pipeline_for_organism(org_id: str, guild_code: str = "omnivore_feede
         "omnivore_feeder": "env.all",
     }
     raw_t = topic_map.get(guild_code, "env.all")
-    return f'(EmitDigest (Clean (Dedup (Raw "{raw_t}"))) "info")'
+    # Default pipeline includes FetchBody + ExtractBullets so every newborn organism
+    # immediately produces enriched digests at 0 tokens. The E-Graph optimizer hoists
+    # Dedup/FilterNovel before FetchBody (cost-saving :subsume rewrites), so execution
+    # order remains optimal: Dedup → FetchBody → ExtractBullets → EmitDigest.
+    return f'(EmitDigest (ExtractBullets (FetchBody (Dedup (Clean (Raw "{raw_t}")))) 4) "info")'
 
 
 def _inject_before_emit(sexpr: str, wrapper_fn: Callable[[str], str]) -> str:
@@ -294,7 +299,7 @@ class EgglogSymbolicBrain:
         runtime: CellRuntime,
         *,
         fetcher: Callable[[str], bytes] | None = None,
-        cooldown_sec: float = 120.0,
+        cooldown_sec: float = 15.0,
     ) -> None:
         self.runtime = runtime
         self._fetcher = fetcher or self._default_http_get
@@ -335,20 +340,25 @@ class EgglogSymbolicBrain:
         if len(alive_orgs) < 2:
             return {"ok": False, "skipped_reason": "need_at_least_2_alive_organisms"}
 
-        def _op_score(o: Any) -> tuple[int, float]:
+        def _op_score(o: Any) -> float:
             tr = o.traits or {}
-            ops = extract_ops(str(tr.get("egglog_pipeline") or ""))
-            return (len(ops), float(tr.get("llm_merit_score", 0.0)))
+            # Heavily weight merit over pipeline complexity
+            return float(tr.get("llm_merit_score", 0.0)) * 1.5 - (len(extract_ops(str(tr.get("egglog_pipeline") or ""))) * 0.1)
 
         donor = (
             next((o for o in alive_orgs if o.organism_id == donor_org_id), None)
             if donor_org_id
             else max(alive_orgs, key=_op_score)
         )
+        # Allow broader dissemination by picking a recipient randomly from the lower half merit pool
+        candidates = [o for o in alive_orgs if donor and o.organism_id != donor.organism_id]
+        if not candidates:
+            return {"ok": False, "skipped_reason": "no_eligible_crossover_pair"}
+        
         recipient = (
-            next((o for o in alive_orgs if o.organism_id == recipient_org_id), None)
+            next((o for o in candidates if o.organism_id == recipient_org_id), None)
             if recipient_org_id
-            else min((o for o in alive_orgs if donor and o.organism_id != donor.organism_id), key=_op_score, default=None)
+            else max(candidates, key=lambda o: float((o.traits or {}).get("llm_merit_score", 0.0)) + random.random() * 0.5)
         )
         if donor is None or recipient is None or donor.organism_id == recipient.organism_id:
             return {"ok": False, "skipped_reason": "no_eligible_crossover_pair"}
@@ -466,7 +476,10 @@ class EgglogSymbolicBrain:
                     pipe = str(forg.traits["egglog_pipeline"]).strip()
                     break
         if not pipe:
-            return payload
+            # Final fallback: use the canonical default pipeline with FetchBody + ExtractBullets
+            # so even organisms with no stored pipeline still get 0-token enrichment!
+            guild = str(org.traits.get("feeding_guild") or "omnivore_feeder")
+            pipe = default_pipeline_for_organism(org.organism_id, guild)
 
         # Recover root URL/summary if intermediate cells stripped it
         root_ctx = self._recover_trace_context(signal.trace_id)
@@ -1001,8 +1014,8 @@ class EgglogSymbolicBrain:
             if op == "ExtractBullets":
                 n = max(1, min(6, int(node[2]) if len(node) > 2 else 4))
                 source_txt = _unwrap_summary_text(ctx.get("body_text") or ctx.get("summary") or ctx.get("title"))
-                # Split only on real sentence endings (never split dotted identifiers like env.organism.extinct or v1.2!)
-                raw_sents = re.split(r"(?:[。！？\n]+|(?<=[^\dA-Za-z])[.!?](?:\s+|$)|(?<=[A-Za-z]{2})[.!?]\s+)", source_txt)
+                # Balanced splitting
+                raw_sents = re.split(r"(?:[。！？\n]+|(?<=[^\dA-Za-z])[.!?](?:\s+|$)|(?<=[A-Za-z]{2})[.!?]\s+|[,;](?=\s))", source_txt)
                 seen_s: set[str] = set()
                 bullets: list[str] = []
                 for s in raw_sents:

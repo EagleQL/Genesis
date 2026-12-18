@@ -810,6 +810,7 @@ class LocalHeuristicBrain(BaseBrain):
         return [], state
     seen.append(sig_key)
     out_topic = "user.alert" if sev in ("high", "critical", "error", "warning", "medium") else "user.digest"
+    link = str(p.get("link") or p.get("url") or "").strip()
     return [
         {
             "topic": out_topic,
@@ -817,6 +818,7 @@ class LocalHeuristicBrain(BaseBrain):
                 "title": title,
                 "body": body,
                 "severity": sev if sev in ("info", "medium", "high", "critical") else "info",
+                "url": link,
             },
         }
     ], {"seen": seen[-30:]}
@@ -1371,6 +1373,7 @@ def handle(signal):
                 "title": f"AI 简报 [{tag_str}]：{title}",
                 "body": body[:420],
                 "severity": "medium" if score >= 45 else "info",
+                "url": link,
             },
         }
     ]
@@ -1383,6 +1386,7 @@ def handle(signal):
                     "body": body[:360],
                     "severity": "medium",
                     "suggested_action": f"建议精读原文并评估对现有智能体/工程栈的影响：{link}",
+                    "url": link,
                 },
             }
         )
@@ -1421,11 +1425,12 @@ def handle(signal):
     sev = str(p.get("severity", "high")).lower()
     title = str(p.get("title", "运维事件"))
     summary = str(p.get("summary", ""))
+    link = str(p.get("link") or p.get("url") or "").strip()
     if sev in ("critical", "high", "error"):
         return [
             {
                 "topic": "user.alert",
-                "payload": {"title": title, "body": summary, "severity": sev},
+                "payload": {"title": title, "body": summary, "severity": sev, "url": link},
             },
             {
                 "topic": "user.action_draft",
@@ -1434,13 +1439,14 @@ def handle(signal):
                     "body": summary,
                     "severity": sev,
                     "suggested_action": "核查对应服务日志、最近变更与资源水位，确认是否需要回滚或扩容。",
+                    "url": link,
                 },
             },
         ]
     return [
         {
             "topic": "user.digest",
-            "payload": {"title": title, "body": summary, "severity": "info"},
+            "payload": {"title": title, "body": summary, "severity": "info", "url": link},
         }
     ]
 '''

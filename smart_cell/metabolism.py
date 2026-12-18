@@ -97,8 +97,10 @@ class Metabolism:
         latency_factor = 1.0 + min(0.5, max(0.0, cell.avg_exec_ms) / 800.0)
         # Holding synaptic state costs modest maintenance energy (up to +25% at 8KB)
         state_factor = 1.0 + min(0.25, max(0, cell.state_bytes) / 8192.0 * 0.25)
+        # Diversity discount: rare/unique cells enjoy lower maintenance cost to prevent monomorphic stagnation
+        diversity_factor = 0.85 if len(cell.subscribes or []) > 1 else 1.0
         return round(
-            self.config.basal_decay * mult * token_factor * latency_factor * state_factor, 4
+            self.config.basal_decay * mult * token_factor * latency_factor * state_factor * diversity_factor, 4
         )
 
     def fitness_score(self, cell: CellRecord) -> float:

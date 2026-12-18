@@ -259,5 +259,58 @@ class SymbolicEgglogBrainTests(unittest.TestCase):
                 rt.close()
 
 
+    def test_default_pipeline_includes_fetch_and_bullets_for_zero_token_enrichment(self) -> None:
+        """Newborn organisms with NO stored pipeline must still get 0-token enrichment via the
+        canonical default pipeline (FetchBody + ExtractBullets), not a bare Clean+Dedup passthrough."""
+        from smart_cell.symbolic_engine import default_pipeline_for_organism
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = CellRuntime(tmp)
+            try:
+                # 1) Default pipeline must include FetchBody + ExtractBullets
+                for guild in ("omnivore_feeder", "web_feeder", "system_feeder", "human_work_feeder", "game_feeder"):
+                    pipe = default_pipeline_for_organism("org_test", guild)
+                    self.assertIn("FetchBody", pipe, f"guild={guild} missing FetchBody")
+                    self.assertIn("ExtractBullets", pipe, f"guild={guild} missing ExtractBullets")
+                    self.assertIn("Dedup", pipe, f"guild={guild} missing Dedup")
+
+                # 2) enrich_output_payload on an organism with NO stored pipeline still enriches
+                def _fake_fetch(url: str) -> bytes:
+                    return (
+                        "<html><body>"
+                        "<p>核心要点甲：零Token符号管道为新生生命体即时赋能正文抓取与要点提炼。</p>"
+                        "<p>核心要点乙：无需等待LLM验证反馈，默认管道已内建结构化增强能力。</p>"
+                        "</body></html>"
+                    ).encode("utf-8")
+
+                brain = EgglogSymbolicBrain(rt, fetcher=_fake_fetch, cooldown_sec=0.0)
+                rt.symbolic_enricher = brain.enrich_output_payload
+
+                # Mount a newborn organism with empty traits (no egglog_pipeline stored)
+                from smart_cell.types import CellTier, OrganismRecord
+                rt.store.save_organism(OrganismRecord(
+                    organism_id="org_newborn2", name="新生幼体2", species_code="frontier_nomad",
+                    stem_goal="test", parent_organism_id=None, traits={},
+                ))
+                rt.mount_differentiated_cell(
+                    name="nb2_out", role="nb2", subscribes=["tissue.y"], emits=["user.digest"],
+                    code="def handle(s): return [{'topic':'user.digest','payload':{'title':'t','body':'t','url':'https://news.example.com/article/99'}}]",
+                    smoke_tests=[{"signal": {"topic": "tissue.y", "payload": {}}, "expect_min_events": 1}],
+                    rationale="nb2", tier=CellTier.ORGAN.value, organism_id="org_newborn2",
+                )
+                nb2_cid = [c.cell_id for c in rt.store.alive_cells() if c.name == "nb2_out"][0]
+
+                res = brain.enrich_output_payload(Signal(
+                    "user.digest", nb2_cid,
+                    {"title": "测试文章标题", "body": "测试文章标题", "url": "https://news.example.com/article/99"},
+                ))
+                self.assertIsNotNone(res, "newborn organism with no stored pipeline must still enrich")
+                self.assertEqual(res.get("egglog_tokens"), 0)
+                self.assertIn("核心要点甲", res["body"])
+                self.assertIn("核心要点乙", res["body"])
+                self.assertEqual(brain.total_outputs_enriched, 1)
+            finally:
+                rt.close()
+
+
 if __name__ == "__main__":
     unittest.main()
