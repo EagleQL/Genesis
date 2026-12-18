@@ -521,6 +521,31 @@ class TestAgencyAndOrganismMind(unittest.TestCase):
         self.assertNotEqual(p1["event_id"], p2["event_id"])
         self.assertNotEqual(p1["title"], p2["title"])
 
+    def test_direct_grant_auto_resolves_pending_requests_for_same_permission(self) -> None:
+        req = self.agency.evaluate_permission_needs(
+            age_years=60.0, force=True, target_key="external_api_interact"
+        )
+        self.assertIsNotNone(req)
+        assert req is not None
+        self.assertEqual(req["status"], "pending")
+        self.assertEqual(
+            len(self.agency.snapshot(age_years=60.0)["pending_requests"]), 1
+        )
+
+        # Direct grant from permission matrix / API must auto-close the pending request
+        self.agency.set_permission(
+            "external_api_interact",
+            granted=True,
+            scope={"endpoint_url": "https://example.com/api/interact"},
+            source="human_direct",
+        )
+        snap = self.agency.snapshot(age_years=60.0)
+        self.assertEqual(snap["pending_requests"], [])
+        closed = self.store.get_permission_request(req["id"])
+        self.assertIsNotNone(closed)
+        assert closed is not None
+        self.assertEqual(closed["status"], "approved")
+
 
 if __name__ == "__main__":
     unittest.main()

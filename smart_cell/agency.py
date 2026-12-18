@@ -232,6 +232,36 @@ class OrganismAgency:
                 pass
         with self._lock:
             self._grants = grants
+            granted_keys = [k for k, v in grants.items() if isinstance(v, dict) and v.get("granted")]
+        for k in granted_keys:
+            self._resolve_pending_requests_for_granted(
+                k,
+                note="权限已授予，自动关闭历史待审批记录",
+                scope=self.get_scope(k),
+            )
+
+    def _resolve_pending_requests_for_granted(
+        self,
+        permission_key: str,
+        *,
+        note: str,
+        exclude_req_id: str | None = None,
+        scope: dict[str, Any] | None = None,
+    ) -> int:
+        resolved = 0
+        for req in self.runtime.store.list_permission_requests(status="pending", limit=60):
+            if req["permission_key"] != permission_key:
+                continue
+            if exclude_req_id and req["id"] == exclude_req_id:
+                continue
+            self.runtime.store.update_permission_request(
+                req["id"],
+                status="approved",
+                decision_note=note,
+                proposed_scope=scope if isinstance(scope, dict) and scope else None,
+            )
+            resolved += 1
+        return resolved
 
     def _save_grants(self) -> None:
         with self._lock:
@@ -255,22 +285,30 @@ class OrganismAgency:
         granted: bool,
         scope: dict[str, Any] | None = None,
         source: str = "human_decision",
+        auto_resolve_pending: bool = True,
     ) -> dict[str, Any]:
         if permission_key not in PERMISSION_BY_KEY:
             raise ValueError(f"unknown_permission:{permission_key}")
         spec = PERMISSION_BY_KEY[permission_key]
         validated_scope = self._validate_scope(permission_key, scope or {})
+        merged_scope = {
+            "hourly_limit": spec.hourly_limit,
+            **validated_scope,
+        }
         with self._lock:
             self._grants[permission_key] = {
                 "granted": bool(granted),
                 "source": source,
-                "scope": {
-                    "hourly_limit": spec.hourly_limit,
-                    **validated_scope,
-                },
+                "scope": merged_scope,
                 "updated_at": time.time(),
             }
             self._save_grants()
+            if granted and auto_resolve_pending:
+                self._resolve_pending_requests_for_granted(
+                    permission_key,
+                    note="已通过直接授权批准",
+                    scope=merged_scope,
+                )
             return copy.deepcopy(self._grants[permission_key])
 
     def update_permission_scope(
@@ -592,12 +630,19 @@ class OrganismAgency:
                     granted=True,
                     scope=validated,
                     source="human_approved",
+                    auto_resolve_pending=False,
                 )
                 updated = self.runtime.store.update_permission_request(
                     req_id,
                     status="approved",
                     decision_note=note or "人类已批准",
                     proposed_scope=validated,
+                )
+                self._resolve_pending_requests_for_granted(
+                    perm_key,
+                    note=note or "同类申请已批准，自动合并关闭",
+                    exclude_req_id=req_id,
+                    scope=validated,
                 )
             else:
                 updated = self.runtime.store.update_permission_request(
