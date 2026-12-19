@@ -10,7 +10,7 @@ services:
       - no-new-privileges:true
     pids_limit: 512
     mem_limit: 2048m
-    cpus: 5.0
+    cpus: ${SMART_CELL_CPUS:-5.0}
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001
     volumes:
@@ -48,7 +48,7 @@ services:
       - no-new-privileges:true
     pids_limit: 512
     mem_limit: 2048m
-    cpus: 5.0
+    cpus: ${SMART_CELL_CPUS:-5.0}
     ports:
       - "127.0.0.1:${SMART_CELL_PORT:-37429}:37429"
     restart: unless-stopped
@@ -58,10 +58,10 @@ services:
       - smart_cell_state:/workspace/state
       - smart_cell_env:/workspace/sandbox_env
       # Strictly READ-ONLY host environment mounts (kernel-enforced :ro — zero write possible!)
-      - /Users/phoenix/Documents/workspace:/mnt/host_workspace:ro
-      - /Users/phoenix/Downloads:/mnt/host_downloads:ro
+      - "${SMART_CELL_HOST_WORKSPACE_PATH:-/Users/phoenix/Documents/workspace}:/mnt/host_workspace:ro"
+      - "${SMART_CELL_HOST_DOWNLOADS_PATH:-/Users/phoenix/Downloads}:/mnt/host_downloads:ro"
       # Dedicated isolated deliverable output folder on host (written reports & briefs land here)
-      - /Users/phoenix/Documents/zaowu-outputs:/mnt/zaowu_outputs:rw
+      - "${SMART_CELL_HOST_OUTPUTS_PATH:-/Users/phoenix/Documents/zaowu-outputs}:/mnt/zaowu_outputs:rw"
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
