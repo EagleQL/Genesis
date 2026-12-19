@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import unittest
@@ -149,7 +150,11 @@ class ExocortexAndAgencyConcurrencyTests(unittest.TestCase):
             finally:
                 rt.close()
 
-    def test_organism_agency_concurrent_permission_read_write_stress(self) -> None:
+    @patch(
+        "socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    def test_organism_agency_concurrent_permission_read_write_stress(self, _mock_dns) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rt = CellRuntime(tmp)
             try:
