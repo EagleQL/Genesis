@@ -209,7 +209,8 @@ def handle(signal):
                 stem = StemCell(rt, LocalHeuristicBrain(), max_alive_cells=28)
 
                 # Poll high-intensity stimuli & run pure-code evolution cycles so L1 -> L2 -> L3 all emerge!
-                for _ in range(4):
+                # 6 cycles guarantee emergence even on 2-core runners (turbo limits actions/cycle to CPUs/2).
+                for _ in range(6):
                     rt.poll_sensors()
                     stem.evolve_once(force=True)
 

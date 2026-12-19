@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import socket
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from smart_cell.atoms import AtomicUnitRegistry, compute_atom_identity
 from smart_cell.llm import LocalHeuristicBrain
@@ -166,7 +168,11 @@ class ExclusiveAtomsVerificationTests(unittest.TestCase):
             finally:
                 rt.close()
 
-    def test_llm_verification_grants_privilege_and_bypasses_hourly_quota(self) -> None:
+    @patch(
+        "socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    def test_llm_verification_grants_privilege_and_bypasses_hourly_quota(self, _mock_dns) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rt = CellRuntime(tmp)
             try:
