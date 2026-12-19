@@ -10,12 +10,11 @@ RUN apt-get update \
     && useradd -u 10001 -g cellgroup -m -s /usr/sbin/nologin celluser
 
 WORKDIR /app
-RUN pip install --no-cache-dir "egglog>=11.0.0"
 COPY pyproject.toml /app/pyproject.toml
 COPY smart_cell /app/smart_cell
 COPY tests /app/tests
 
-RUN pip install --no-cache-dir --no-deps . \
+RUN pip install --no-cache-dir . \
     && mkdir -p /workspace/state /workspace/sandbox_env \
     && chown -R celluser:cellgroup /workspace
 
